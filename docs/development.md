@@ -10,7 +10,7 @@ npm run check:compat     # every gate, run independently and aggregated
 npm run check            # type-check with TypeScript 7
 npm run lint             # oxlint with the adopted strict baseline
 npm run format:check     # oxfmt formatting check
-npm run check:policy     # adopted quality-policy verification
+npm run check:policy     # quality policy, source coverage, and directive verification
 npm test                 # breakdown, native session fixtures, and overlay allocation tests
 ```
 
@@ -18,7 +18,7 @@ The Pi development cohort is pinned to official `1.7.0`: the eight-package Pi co
 
 ## Quality policy
 
-The repository follows the [Strict Oxlint and Oxfmt Engineering Standard](quality/standard.md) (v5.1.2), adopted with the recorded decisions in [quality/records.md](quality/records.md). `check:policy` verifies the adopted baseline on every run: configuration integrity against the standard, compiler and lint coverage of maintained source, and the recorded exceptions against the source. Relaxations require a quality-exception record; the machine-readable manifest is [quality/exceptions.json](quality/exceptions.json).
+The repository follows the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md), adopted at v5.8 with the local records in [quality/records.md](quality/records.md). `check:policy` verifies baseline-floor integrity, native compiler and lint source coverage, directive policy, and recorded exceptions against [quality/exceptions.json](quality/exceptions.json).
 
 ## Lockfile
 
