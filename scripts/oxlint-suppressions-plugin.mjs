@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 const EXCEPTION_ID = /^(QX-[A-Z0-9-]+):\s+\S/u;
 const POLICY_RULE = "repo-policy/documented-disables";
 const SELF_TARGETS = new Set([POLICY_RULE, "repo-policy", "repo-policy/*", "*"]);
+const RUST_DIRECTIVE_COMMENT =
+	/^[\p{White_Space}\uFEFF]*(?:oxlint|eslint)-(?:disable(?:(?:-next)?-line)?|enable)(?:[\p{White_Space}\uFEFF]|$)/u;
+const MISMATCH_WHITESPACE = /[\u0085\uFEFF]/u;
 const repoRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const manifestPath = join(repoRoot, "docs", "quality", "exceptions.json");
 
@@ -162,6 +165,21 @@ function validateDirective(context, recorded, relFile, directive) {
 
 /**
  * @param {import("@oxlint/plugins").Context} context
+ * @param {ReadonlySet<import("@oxlint/plugins").Comment>} directiveNodes
+ */
+function checkHiddenDirectiveComments(context, directiveNodes) {
+	for (const comment of context.sourceCode.getAllComments()) {
+		if (
+			RUST_DIRECTIVE_COMMENT.test(comment.value) &&
+			(MISMATCH_WHITESPACE.test(comment.value) || !directiveNodes.has(comment))
+		) {
+			throw new Error(`Unsupported or hidden directive whitespace in ${context.filename}`);
+		}
+	}
+}
+
+/**
+ * @param {import("@oxlint/plugins").Context} context
  * @param {RecordedManifest} recorded
  * @param {import("@oxlint/plugins").ESTree.Program} programNode
  */
@@ -170,6 +188,7 @@ function verifyFileDirectives(context, recorded, programNode) {
 	for (const problem of problems) {
 		throw new Error(`${problem.message} (${context.filename})`);
 	}
+	checkHiddenDirectiveComments(context, new Set(directives.map((directive) => directive.node)));
 	const relFile = relativeRepoPath(context.filename);
 	/** @type {Map<string, number>} */
 	const seenCounts = new Map();

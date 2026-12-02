@@ -137,6 +137,23 @@ nodeTest("native directive plugin rejects directive bypasses and missing or unkn
 			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
 		},
 		{
+			name: "NEL (U+0085) hidden block disable directive",
+			source: "/* oxlint-disable\u0085*/\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
+			name: "NEL (U+0085) hidden next-line directive",
+			source:
+				"// oxlint-disable-next-line\u0085repo-policy/documented-disables -- hidden\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
+			name: "BOM (U+FEFF) prefixed directive",
+			source:
+				"// \uFEFFoxlint-disable-next-line eslint/no-debugger -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
 			name: "blanket directive",
 			source: "// oxlint-disable-next-line -- QX-001: fixture reason\ndebugger;\n",
 			pattern: /Blanket or self-targeted lint directive/,
