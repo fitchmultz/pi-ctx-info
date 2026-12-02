@@ -10,6 +10,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse, type ParseError, printParseErrorCode } from "jsonc-parser";
+import { type Comment, parseSync } from "oxc-parser";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -53,8 +55,12 @@ const STRICT_BOOL_FALSE_FLAGS: readonly string[] = [
 const ALLOWED_NODE_TEST_ALIASES = new Set(["nodeTest", "nodeIt", "nodeDescribe", "nodeSuite"]);
 const SOURCE_PATTERN = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const MAINTAINED_DIRECTORIES = [".", "scripts"];
-const DIRECTIVE_PATTERN =
-	/^\s*\/\/\s*oxlint-disable-next-line\s+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\s+--\s+(QX-\d+):\s+\S/;
+const OXLINT_CONFIG_NAMES = [".oxlintrc.json", ".oxlintrc.jsonc"];
+// Oxlint checks the first token of the comment, after Unicode whitespace.
+const DISABLE_DIRECTIVE =
+	/^\p{White_Space}*(eslint|oxlint)-disable(?:-next-line|-line)?(?=\p{White_Space}|$)/u;
+const DOCUMENTED_NEXT_LINE =
+	/^\p{White_Space}*oxlint-disable-next-line\p{White_Space}+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\p{White_Space}+--\s+(QX-\d+):\s+\S/u;
 
 function isRecord(value: unknown): value is JsonRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -66,6 +72,38 @@ function readJsonRecord(relativePath: string): JsonRecord {
 		throw new TypeError(`${relativePath} must contain a JSON object`);
 	}
 	return parsed;
+}
+
+type OxlintConfigResult =
+	| { kind: "config"; path: string; config: JsonRecord }
+	| { kind: "invalid"; violations: Violation[] };
+
+function readOxlintConfig(): OxlintConfigResult {
+	const paths = OXLINT_CONFIG_NAMES.filter((name) => existsSync(join(root, name)));
+	const [path] = paths;
+	if (path === undefined || paths.length !== 1) {
+		return {
+			kind: "invalid",
+			violations: ["expected exactly one of .oxlintrc.json and .oxlintrc.jsonc"],
+		};
+	}
+	const errors: ParseError[] = [];
+	const config: unknown = parse(readFileSync(join(root, path), "utf8"), errors, {
+		allowTrailingComma: true,
+	});
+	if (errors.length > 0) {
+		return {
+			kind: "invalid",
+			violations: errors.map(
+				({ error, offset }) =>
+					`${path}: invalid JSONC (${printParseErrorCode(error)} at offset ${offset})`,
+			),
+		};
+	}
+	if (!isRecord(config)) {
+		return { kind: "invalid", violations: [`${path} must contain a JSON object`] };
+	}
+	return { kind: "config", path, config };
 }
 
 function isDeepEqual(actual: unknown, expected: unknown): boolean {
@@ -373,24 +411,37 @@ interface DisableDirective {
 	id: string;
 }
 
-function inspectDirectiveLine(
+type DirectiveResult =
+	| { kind: "directive"; directive: DisableDirective }
+	| { kind: "invalid"; violation: Violation };
+
+function inspectDirectiveComment(
 	file: string,
-	lineNumber: number,
-	line: string,
-): { directive?: DisableDirective; violation?: Violation } {
-	if (/(?:\/\/|\/\*)\s*eslint-disable/i.test(line)) {
-		return { violation: `prohibited eslint-disable directive at ${file}:${lineNumber}` };
+	source: string,
+	comment: Comment,
+): DirectiveResult | null {
+	const prefix = DISABLE_DIRECTIVE.exec(comment.value)?.[1];
+	if (prefix === undefined) {
+		return null;
 	}
-	if (!/(?:\/\/|\/\*)\s*oxlint-disable/.test(line)) {
-		return {};
-	}
-	const match = DIRECTIVE_PATTERN.exec(line);
-	if (match?.[1] === undefined || match[2] === undefined) {
+	const precedingLines = source.slice(0, comment.start).split(/\r\n|[\n\r\u2028\u2029]/u);
+	const lineNumber = precedingLines.length;
+	if (prefix === "eslint") {
 		return {
+			kind: "invalid",
+			violation: `prohibited eslint-disable directive at ${file}:${lineNumber}`,
+		};
+	}
+	const standaloneLine = comment.type === "Line" && precedingLines.at(-1)?.trim() === "";
+	const match = standaloneLine ? DOCUMENTED_NEXT_LINE.exec(comment.value) : null;
+	const [, rule, id] = match ?? [];
+	if (rule === undefined || id === undefined) {
+		return {
+			kind: "invalid",
 			violation: `undocumented or non-single-line oxlint-disable directive at ${file}:${lineNumber}`,
 		};
 	}
-	return { directive: { file, rule: match[1], id: match[2] } };
+	return { kind: "directive", directive: { file, rule, id } };
 }
 
 function scanSourceDirectives(sourceFiles: string[]): {
@@ -400,12 +451,12 @@ function scanSourceDirectives(sourceFiles: string[]): {
 	const directives: DisableDirective[] = [];
 	const violations: Violation[] = [];
 	for (const file of sourceFiles) {
-		const lines = readFileSync(join(root, file), "utf8").split("\n");
-		for (const [index, line] of lines.entries()) {
-			const result = inspectDirectiveLine(file, index + 1, line);
-			if (result.violation !== undefined) {
+		const source = readFileSync(join(root, file), "utf8");
+		for (const comment of parseSync(file, source).comments) {
+			const result = inspectDirectiveComment(file, source, comment);
+			if (result?.kind === "invalid") {
 				violations.push(result.violation);
-			} else if (result.directive !== undefined) {
+			} else if (result?.kind === "directive") {
 				directives.push(result.directive);
 			}
 		}
@@ -504,13 +555,17 @@ function oxlintCoveredFiles(): Set<string> {
 	);
 }
 
-function coverageViolations(sourceFiles: string[], oxlintConfig: JsonRecord): Violation[] {
+function coverageViolations(
+	sourceFiles: string[],
+	oxlintConfig: JsonRecord,
+	configPath: string,
+): Violation[] {
 	const violations: Violation[] = [];
 	if (existsSync(join(root, "docs", "quality", "standard.md"))) {
 		violations.push("stale vendored docs/quality/standard.md must remain retired");
 	}
 	if ("ignorePatterns" in oxlintConfig) {
-		violations.push(".oxlintrc.json must not ignore maintained source");
+		violations.push(`${configPath} must not ignore maintained source`);
 	}
 	const compiled = tscCoveredFiles();
 	const linted = oxlintCoveredFiles();
@@ -525,8 +580,15 @@ function coverageViolations(sourceFiles: string[], oxlintConfig: JsonRecord): Vi
 	return violations;
 }
 
-function main(): void {
-	const oxlintConfig = readJsonRecord(".oxlintrc.json");
+function main(): number {
+	const lintConfig = readOxlintConfig();
+	if (lintConfig.kind === "invalid") {
+		console.error(
+			`lint policy fell below baseline floor:\n- ${lintConfig.violations.join("\n- ")}`,
+		);
+		return 1;
+	}
+	const { config: oxlintConfig, path } = lintConfig;
 	const oxfmtConfig = readJsonRecord(".oxfmtrc.json");
 	const exceptionsManifest = readJsonRecord("docs/quality/exceptions.json");
 	const rules = isRecord(oxlintConfig.rules) ? oxlintConfig.rules : {};
@@ -550,12 +612,13 @@ function main(): void {
 		"directive policy or exception manifest drifted",
 	);
 	assert.deepEqual(
-		coverageViolations(sourceFiles, oxlintConfig),
+		coverageViolations(sourceFiles, oxlintConfig, path),
 		[],
 		"maintained source coverage drifted",
 	);
 
 	console.log("quality policy verified: baseline floor, source coverage, directive policy");
+	return 0;
 }
 
-main();
+process.exitCode = main();

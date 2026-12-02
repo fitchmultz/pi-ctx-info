@@ -7,8 +7,10 @@
 - **Repository and adopted version:** `fitchmultz/pi-ctx-info`, [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md), upgraded on branch `chore/oxlint-oxfmt-v5-8`.
 - **Supported runtimes and package manager:** Node `>=24.22.3 <25 || >=26.13.1`, npm 12 (`packageManager`: `npm@12.2.0`).
 - **Installed toolchain versions:** `oxlint 1.96.0`, `tsrs 7.1.0-beta.tsrs8` (`tsrs-lint` type-aware backend), `oxfmt 0.81.0`, `typescript 7.0.2`, `@types/node 24.19.0`.
+- **Policy verifier:** `jsonc-parser 3.3.1` reads either Oxlint config filename with comments and trailing commas. `oxc-parser 0.161.0` (the parser version used by Oxlint 1.96.0) supplies JavaScript and TypeScript comment tokens for directive and exception checks.
 - **Configuration files, compiler projects, and source profiles:**
   - `.oxlintrc.json`: Appendix A baseline with the v5.8 Section 6.4 Option 2 `node:test` mapping (`nodeTest`, `nodeIt`, `nodeDescribe`, `nodeSuite` from `"node:test"`) scoped to the test override (`**/*.test.*`, `**/*.spec.*`, `**/__tests__/**`). No `overrides[].plugins` entries repeat root plugins.
+  - Production retains `max-params: 4` under Section 9.5. Lint passes at this limit without any parameter-count exceptions.
   - `.oxfmtrc.json`: v5.8 Section 7.1 baseline (`sortPackageJson: true`, `ignorePatterns: ["package-lock.json"]`), preserving `"useTabs": true` as the repository's established style convention.
   - `tsconfig.json`: one TypeScript 7 project (`target: "ES2025"`, `module: "NodeNext"`, `types: ["node"]`, `noEmit: true`, `allowImportingTsExtensions: true`, `verbatimModuleSyntax: true`, `erasableSyntaxOnly: true`, `skipLibCheck: true`) covering `*.ts` and `scripts/*.ts`. Tests and scripts execute directly via Node native type stripping.
 - **Formatter and generator ownership:** `oxfmt` owns formatting for all maintained text (TypeScript, JSON, Markdown, YAML); npm owns `package-lock.json` (excluded via `ignorePatterns`). The repository has no generators or generated output; `.github/readme/*.svg` is a static asset.
