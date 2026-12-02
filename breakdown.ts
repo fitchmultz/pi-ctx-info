@@ -213,16 +213,6 @@ function accountMessage(message: MessageLike, add: AddTokens, largest: LargestEn
 	}
 }
 
-/** Account for every native context message, skipping bash runs already excluded from context. */
-function accountMessages(messages: MessageLike[], add: AddTokens, largest: LargestEntry[]): void {
-	for (const message of messages) {
-		if (message.role === "bashExecution" && message.excludeFromContext === true) {
-			continue;
-		}
-		accountMessage(message, add, largest);
-	}
-}
-
 export function buildBreakdown(input: BreakdownInput): Breakdown {
 	const totals = new Map<string, number>();
 	const subs = new Map<string, SubRow[]>();
@@ -247,7 +237,12 @@ export function buildBreakdown(input: BreakdownInput): Breakdown {
 	expandedSubs.set("tools", toolRows.expandedSubs);
 
 	// Native context messages. System checkpoints are already counted above.
-	accountMessages(input.messages, add, largest);
+	for (const message of input.messages) {
+		if (message.role === "bashExecution" && message.excludeFromContext === true) {
+			continue;
+		}
+		accountMessage(message, add, largest);
+	}
 
 	const categories: CategoryRow[] = [];
 	for (const key of CATEGORY_ORDER) {

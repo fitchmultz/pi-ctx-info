@@ -1,25 +1,23 @@
 /**
- * Verifies the adopted strict oxlint/oxfmt quality policy (docs/quality/standard.md).
- *
- * Fails when the lint or formatter configuration drifts from the adopted baseline,
- * when maintained source is left outside compiler/lint coverage, or when
- * recorded exceptions stop matching the source.
+ * Verifies repo-owned quality safeguards against the Strict Oxlint and Oxfmt
+ * Engineering Standard (https://fitchhub.com/standards/oxlint-oxfmt.md):
+ * - Baseline-floor lint and formatter integrity (not a strictness ceiling)
+ * - Native compiler (tsc) and linter (oxlint --debug=files) coverage of maintained source
+ * - Single-line documented disable directive policy and exception manifest sync
  */
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import oxfmtConfig from "../.oxfmtrc.json" with { type: "json" };
-import oxlintConfig from "../.oxlintrc.json" with { type: "json" };
-import exceptions from "../docs/quality/exceptions.json" with { type: "json" };
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-type OxlintConfig = typeof oxlintConfig;
+type JsonRecord = Record<string, unknown>;
 type Violation = string;
 
-/** Rules the adopted baseline deliberately leaves off (standard, Appendix A). */
-const BASELINE_OFF_RULES: readonly string[] = [
+/** Rules the v5.8 baseline deliberately leaves off (additional rules may be enabled). */
+const BASELINE_OFF_RULES = new Set([
 	"no-await-in-loop",
 	"no-control-regex",
 	"no-underscore-dangle",
@@ -31,10 +29,44 @@ const BASELINE_OFF_RULES: readonly string[] = [
 	"unicorn/consistent-function-scoping",
 	"unicorn/no-array-reverse",
 	"unicorn/no-array-sort",
+]);
+
+const BASE_PLUGINS: readonly string[] = [
+	"eslint",
+	"typescript",
+	"unicorn",
+	"oxc",
+	"import",
+	"promise",
 ];
 
+const STRICT_BOOL_FALSE_FLAGS: readonly string[] = [
+	"allowAny",
+	"allowNullableBoolean",
+	"allowNullableEnum",
+	"allowNullableNumber",
+	"allowNullableString",
+	"allowNumber",
+	"allowString",
+];
+
+const ALLOWED_NODE_TEST_ALIASES = new Set(["nodeTest", "nodeIt", "nodeDescribe", "nodeSuite"]);
 const SOURCE_PATTERN = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const MAINTAINED_DIRECTORIES = [".", "scripts"];
+const DIRECTIVE_PATTERN =
+	/^\s*\/\/\s*oxlint-disable-next-line\s+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\s+--\s+(QX-\d+):\s+\S/;
+
+function isRecord(value: unknown): value is JsonRecord {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readJsonRecord(relativePath: string): JsonRecord {
+	const parsed: unknown = JSON.parse(readFileSync(join(root, relativePath), "utf8"));
+	if (!isRecord(parsed)) {
+		throw new TypeError(`${relativePath} must contain a JSON object`);
+	}
+	return parsed;
+}
 
 function isDeepEqual(actual: unknown, expected: unknown): boolean {
 	try {
@@ -45,182 +77,294 @@ function isDeepEqual(actual: unknown, expected: unknown): boolean {
 	}
 }
 
-function drift(label: string, actual: unknown, expected: unknown): Violation | null {
-	return isDeepEqual(actual, expected) ? null : `${label} drifted from the adopted baseline`;
+function checkEqual(label: string, actual: unknown, expected: unknown): Violation | null {
+	return isDeepEqual(actual, expected) ? null : `${label} violates baseline floor`;
 }
 
 function compact(values: (Violation | null)[]): Violation[] {
 	return values.filter((value): value is Violation => value !== null);
 }
 
-function globalOptionViolations(config: OxlintConfig): Violation[] {
-	const { options } = config;
-	return compact([
-		drift("options.typeAware", options.typeAware, true),
-		drift("options.typeCheck", options.typeCheck, false),
-		drift("options.denyWarnings", options.denyWarnings, true),
-		drift("options.reportUnusedDisableDirectives", options.reportUnusedDisableDirectives, "error"),
-		drift("options.respectEslintDisableDirectives", options.respectEslintDisableDirectives, false),
-	]);
+interface ParsedRule {
+	severity: string;
+	options: JsonRecord | undefined;
+	raw: unknown;
 }
 
-function structuralViolations(config: OxlintConfig): Violation[] {
-	const { rules } = config;
-	return compact([
-		drift("complexity", rules.complexity, ["error", { max: 10, variant: "modified" }]),
-		drift("max-depth", rules["max-depth"], ["error", { max: 3 }]),
-		drift("max-params", rules["max-params"], ["error", { max: 4 }]),
-		drift("max-statements", rules["max-statements"], ["error", { max: 40 }]),
-		drift("max-lines-per-function", rules["max-lines-per-function"], [
-			"error",
-			{ max: 80, skipBlankLines: true, skipComments: true, IIFEs: true },
-		]),
-		drift("max-lines", rules["max-lines"], [
-			"error",
-			{ max: 500, skipBlankLines: true, skipComments: true },
-		]),
-	]);
-}
-
-function testProfileViolations(config: OxlintConfig): Violation[] {
-	const testOverride = config.overrides[0];
-	if (testOverride === undefined) {
-		return ["test override profile missing"];
+function parseRule(rules: JsonRecord, name: string): ParsedRule | null {
+	const entry = rules[name];
+	if (typeof entry === "string") {
+		return { severity: entry, options: undefined, raw: entry };
 	}
-	const violation = drift("test override profile", testOverride.rules, {
-		complexity: ["error", { max: 15, variant: "modified" }],
-		"max-depth": ["error", { max: 4 }],
-		"max-params": ["error", { max: 6 }],
-		"max-statements": "off",
-		"max-lines-per-function": "off",
-		"max-lines": "off",
-	});
-	return violation === null ? [] : [violation];
+	if (Array.isArray(entry) && typeof entry[0] === "string") {
+		return { severity: entry[0], options: isRecord(entry[1]) ? entry[1] : undefined, raw: entry };
+	}
+	return null;
 }
 
-function safetyRuleViolations(config: OxlintConfig): Violation[] {
-	const { rules } = config;
+function checkMaxRule(rules: JsonRecord, name: string, maxAllowed: number): Violation | null {
+	const rule = parseRule(rules, name);
+	if (rule === null || rule.severity !== "error" || rule.options === undefined) {
+		return `${name} must be enabled at error with max <= ${maxAllowed}`;
+	}
+	const max = rule.options.max;
+	if (typeof max !== "number" || max > maxAllowed) {
+		return `${name} max (${String(max)}) exceeds floor ${maxAllowed}`;
+	}
+	return null;
+}
+
+function globalOptionViolations(config: JsonRecord): Violation[] {
+	const options = isRecord(config.options) ? config.options : {};
 	return compact([
-		drift("typescript/no-explicit-any", rules["typescript/no-explicit-any"], [
-			"error",
-			{ fixToUnknown: false, ignoreRestArgs: false },
-		]),
-		drift(
-			"typescript/no-unsafe-type-assertion",
-			rules["typescript/no-unsafe-type-assertion"],
+		checkEqual("options.typeAware", options.typeAware, true),
+		checkEqual("options.denyWarnings", options.denyWarnings, true),
+		checkEqual(
+			"options.reportUnusedDisableDirectives",
+			options.reportUnusedDisableDirectives,
 			"error",
 		),
-		drift("typescript/strict-boolean-expressions", rules["typescript/strict-boolean-expressions"], [
-			"error",
-			{
-				allowAny: false,
-				allowNullableBoolean: false,
-				allowNullableEnum: false,
-				allowNullableNumber: false,
-				allowNullableObject: true,
-				allowNullableString: false,
-				allowNumber: false,
-				allowString: false,
-			},
-		]),
-		drift("eqeqeq", rules.eqeqeq, ["error", "always"]),
-		drift("no-implicit-coercion", rules["no-implicit-coercion"], "error"),
-		drift("no-param-reassign", rules["no-param-reassign"], [
-			"error",
-			{ props: true, ignorePropertyModificationsFor: [], ignorePropertyModificationsForRegex: [] },
-		]),
+		checkEqual(
+			"options.respectEslintDisableDirectives",
+			options.respectEslintDisableDirectives,
+			false,
+		),
 	]);
 }
 
-function floatingPromisesSetting(): unknown {
-	return [
-		"error",
-		{
-			checkThenables: true,
-			ignoreIIFE: false,
-			ignoreVoid: false,
-			allowForKnownSafeCalls: [exceptions.exceptions["QX-001"].config],
-			allowForKnownSafePromises: [],
-		},
-	];
-}
-
-function promiseRuleViolations(config: OxlintConfig): Violation[] {
-	const { rules } = config;
-	return compact([
-		drift(
-			"typescript/no-floating-promises",
-			rules["typescript/no-floating-promises"],
-			floatingPromisesSetting(),
-		),
-		drift("typescript/no-misused-promises", rules["typescript/no-misused-promises"], "error"),
-		drift("typescript/await-thenable", rules["typescript/await-thenable"], "error"),
-		drift("promise/catch-or-return", rules["promise/catch-or-return"], "error"),
-		drift("import/no-cycle", rules["import/no-cycle"], [
-			"error",
-			{ ignoreTypes: false, ignoreExternal: false, allowUnsafeDynamicCyclicDependency: false },
-		]),
+function categoryAndPluginViolations(config: JsonRecord): Violation[] {
+	const categories = isRecord(config.categories) ? config.categories : {};
+	const plugins = Array.isArray(config.plugins) ? config.plugins : [];
+	const violations = compact([
+		checkEqual("categories.correctness", categories.correctness, "error"),
+		checkEqual("categories.suspicious", categories.suspicious, "error"),
+		checkEqual("categories.perf", categories.perf, "error"),
 	]);
-}
-
-function offRuleViolations(config: OxlintConfig): Violation[] {
-	const offRules: string[] = [];
-	for (const [name, setting] of Object.entries(config.rules)) {
-		const severity = Array.isArray(setting) ? setting[0] : setting;
-		if (severity !== "error") {
-			offRules.push(name);
+	for (const plugin of BASE_PLUGINS) {
+		if (!plugins.includes(plugin)) {
+			violations.push(`plugins must include ${plugin}`);
 		}
 	}
-	const expected = [...BASELINE_OFF_RULES].sort();
-	const actual = [...offRules].sort();
-	return isDeepEqual(actual, expected)
-		? []
-		: [`rules left off changed from the adopted baseline: ${actual.join(", ")}`];
+	return violations;
 }
 
-function configViolations(config: OxlintConfig): Violation[] {
+function structuralFloorViolations(rules: JsonRecord): Violation[] {
+	const complexity = parseRule(rules, "complexity");
+	const maxLines = parseRule(rules, "max-lines");
+	const skipBlank = maxLines?.options?.skipBlankLines === true;
+	const skipComments = maxLines?.options?.skipComments === true;
+	return compact([
+		checkMaxRule(rules, "complexity", 10),
+		complexity?.options?.variant === "modified" ? null : "complexity must use variant: modified",
+		checkMaxRule(rules, "max-depth", 3),
+		checkMaxRule(rules, "max-params", 5),
+		checkMaxRule(rules, "max-lines", 800),
+		skipBlank && skipComments
+			? null
+			: "max-lines must set skipBlankLines: true and skipComments: true",
+	]);
+}
+
+function checkFloatingPromisesFloor(
+	rules: JsonRecord,
+	label: string,
+	allowNodeTestAliases: boolean,
+): Violation[] {
+	const rule = parseRule(rules, "typescript/no-floating-promises");
+	if (rule === null || rule.severity !== "error" || rule.options === undefined) {
+		return [`${label}: typescript/no-floating-promises must be enabled`];
+	}
+	const violations = compact([
+		checkEqual(`${label}.checkThenables`, rule.options.checkThenables, true),
+		checkEqual(`${label}.ignoreIIFE`, rule.options.ignoreIIFE, false),
+		checkEqual(`${label}.ignoreVoid`, rule.options.ignoreVoid, false),
+		checkEqual(`${label}.allowForKnownSafePromises`, rule.options.allowForKnownSafePromises, []),
+	]);
+	const safeCalls = Array.isArray(rule.options.allowForKnownSafeCalls)
+		? rule.options.allowForKnownSafeCalls
+		: [];
+	if (!allowNodeTestAliases) {
+		if (safeCalls.length > 0) {
+			violations.push(`${label}: allowForKnownSafeCalls must be empty in production`);
+		}
+		return violations;
+	}
+	return [...violations, ...nodeTestSafeCallViolations(safeCalls, label)];
+}
+
+function nodeTestSafeCallViolations(safeCalls: unknown[], label: string): Violation[] {
+	const violations: Violation[] = [];
+	for (const entry of safeCalls) {
+		if (
+			!isRecord(entry) ||
+			entry.from !== "package" ||
+			entry.package !== "node:test" ||
+			!Array.isArray(entry.name)
+		) {
+			violations.push(`${label}: unexpected allowForKnownSafeCalls entry`);
+			continue;
+		}
+		for (const name of entry.name) {
+			if (typeof name !== "string" || !ALLOWED_NODE_TEST_ALIASES.has(name)) {
+				violations.push(`${label}: disallowed node:test safe-call name ${String(name)}`);
+			}
+		}
+	}
+	return violations;
+}
+
+function strictBoolViolations(rules: JsonRecord): Violation[] {
+	const rule = parseRule(rules, "typescript/strict-boolean-expressions");
+	if (rule === null || rule.severity !== "error" || rule.options === undefined) {
+		return ["typescript/strict-boolean-expressions must be enabled"];
+	}
+	const { options } = rule;
+	const invalid = STRICT_BOOL_FALSE_FLAGS.some((flag) => options[flag] !== false);
+	return invalid ? ["typescript/strict-boolean-expressions violates baseline floor"] : [];
+}
+
+function checkRuleSeverity(rules: JsonRecord, name: string): Violation | null {
+	return parseRule(rules, name)?.severity === "error" ? null : `${name} violates baseline floor`;
+}
+
+function misusedPromisesViolation(rules: JsonRecord): Violation | null {
+	const misused = parseRule(rules, "typescript/no-misused-promises");
+	const cond = misused?.options?.checksConditionals;
+	if (misused?.severity === "error" && isRecord(cond) && cond.flagUnions === "strict") {
+		return null;
+	}
+	return "typescript/no-misused-promises must set checksConditionals.flagUnions: strict";
+}
+
+function promiseAndCycleViolations(rules: JsonRecord): Violation[] {
+	const noCycle = parseRule(rules, "import/no-cycle");
+	const cycleOk = noCycle?.severity === "error" && noCycle.options?.ignoreTypes === false;
 	return [
-		...globalOptionViolations(config),
-		...(drift("categories", config.categories, {
-			correctness: "error",
-			suspicious: "error",
-			perf: "error",
-			pedantic: "off",
-			style: "off",
-			restriction: "off",
-			nursery: "off",
-		}) === null
-			? []
-			: ["categories drifted from the adopted baseline"]),
-		...(drift("plugins", config.plugins, [
-			"eslint",
-			"typescript",
-			"unicorn",
-			"oxc",
-			"import",
-			"promise",
-		]) === null
-			? []
-			: ["plugins drifted from the adopted baseline"]),
-		...structuralViolations(config),
-		...testProfileViolations(config),
-		...safetyRuleViolations(config),
-		...promiseRuleViolations(config),
-		...offRuleViolations(config),
+		...compact([
+			misusedPromisesViolation(rules),
+			checkRuleSeverity(rules, "typescript/await-thenable"),
+			checkRuleSeverity(rules, "promise/catch-or-return"),
+			cycleOk ? null : "import/no-cycle must keep ignoreTypes: false",
+		]),
+		...checkFloatingPromisesFloor(rules, "root", false),
 	];
 }
 
-function formatterViolations(): Violation[] {
-	return compact([
-		drift("oxfmt printWidth", oxfmtConfig.printWidth, 100),
-		drift("oxfmt useTabs", oxfmtConfig.useTabs, true),
-		drift("oxfmt semi", oxfmtConfig.semi, true),
-		drift("oxfmt singleQuote", oxfmtConfig.singleQuote, false),
-		drift("oxfmt trailingComma", oxfmtConfig.trailingComma, "all"),
-		drift("oxfmt endOfLine", oxfmtConfig.endOfLine, "lf"),
-		drift("oxfmt insertFinalNewline", oxfmtConfig.insertFinalNewline, true),
-		drift("oxfmt ignorePatterns", oxfmtConfig.ignorePatterns, ["package-lock.json"]),
+function safetyFloorViolations(rules: JsonRecord): Violation[] {
+	const paramReassign = parseRule(rules, "no-param-reassign");
+	const propsRestricted =
+		paramReassign?.severity === "error" && paramReassign.options?.props === true;
+	return [
+		...compact([
+			checkEqual(
+				"array-callback-return",
+				parseRule(rules, "array-callback-return")?.severity,
+				"error",
+			),
+			checkEqual(
+				"typescript/no-explicit-any",
+				parseRule(rules, "typescript/no-explicit-any")?.raw,
+				["error", { fixToUnknown: false, ignoreRestArgs: false }],
+			),
+			checkEqual(
+				"typescript/no-unsafe-type-assertion",
+				parseRule(rules, "typescript/no-unsafe-type-assertion")?.severity,
+				"error",
+			),
+			checkEqual("eqeqeq", parseRule(rules, "eqeqeq")?.raw, ["error", "always"]),
+			checkEqual(
+				"no-implicit-coercion",
+				parseRule(rules, "no-implicit-coercion")?.severity,
+				"error",
+			),
+			propsRestricted ? null : "no-param-reassign must keep props: true",
+		]),
+		...strictBoolViolations(rules),
+		...promiseAndCycleViolations(rules),
+	];
+}
+
+function offRuleViolations(rules: JsonRecord): Violation[] {
+	const violations: Violation[] = [];
+	for (const name of Object.keys(rules)) {
+		const parsed = parseRule(rules, name);
+		if (parsed === null || (parsed.severity !== "error" && !BASELINE_OFF_RULES.has(name))) {
+			violations.push(`non-baseline rule left non-error: ${name}`);
+		}
+	}
+	return violations;
+}
+
+function repeatedPluginViolations(override: JsonRecord, rootPlugins: Set<string>): Violation[] {
+	if (!Array.isArray(override.plugins)) {
+		return [];
+	}
+	return compact(
+		override.plugins.map((plugin) =>
+			typeof plugin === "string" && rootPlugins.has(plugin)
+				? `override plugins must not repeat root plugin ${plugin}`
+				: null,
+		),
+	);
+}
+
+function findTestOverrideRules(overrides: JsonRecord[]): JsonRecord | null {
+	for (const entry of overrides) {
+		const files = Array.isArray(entry.files) ? entry.files : [];
+		const isTestScope = files.some((glob) => typeof glob === "string" && glob.includes(".test."));
+		if (isTestScope && isRecord(entry.rules)) {
+			return entry.rules;
+		}
+	}
+	return null;
+}
+
+function overrideViolations(config: JsonRecord): Violation[] {
+	const rawOverrides = Array.isArray(config.overrides) ? config.overrides : [];
+	const overrides = rawOverrides.filter((entry): entry is JsonRecord => isRecord(entry));
+	const rootPlugins = new Set(
+		(Array.isArray(config.plugins) ? config.plugins : []).filter(
+			(item): item is string => typeof item === "string",
+		),
+	);
+	const violations = overrides.flatMap((entry) => repeatedPluginViolations(entry, rootPlugins));
+	const testRules = findTestOverrideRules(overrides);
+	if (testRules === null) {
+		return [...violations, "test override profile missing"];
+	}
+	const complexity = parseRule(testRules, "complexity");
+	return [
+		...violations,
+		...compact([
+			checkMaxRule(testRules, "complexity", 15),
+			complexity?.options?.variant === "modified"
+				? null
+				: "test complexity must use variant: modified",
+			checkMaxRule(testRules, "max-depth", 4),
+			checkMaxRule(testRules, "max-params", 6),
+			checkEqual("test max-lines", testRules["max-lines"], "off"),
+		]),
+		...checkFloatingPromisesFloor(testRules, "test override", true),
+	];
+}
+
+function formatterViolations(oxfmtConfig: JsonRecord): Violation[] {
+	const violations = compact([
+		existsSync(join(root, ".oxfmtignore"))
+			? ".oxfmtignore must not exist; use ignorePatterns in .oxfmtrc.json"
+			: null,
+		checkEqual("oxfmt useTabs", oxfmtConfig.useTabs, true),
+		checkEqual("oxfmt endOfLine", oxfmtConfig.endOfLine, "lf"),
+		checkEqual("oxfmt insertFinalNewline", oxfmtConfig.insertFinalNewline, true),
+		oxfmtConfig.sortPackageJson === false ? "oxfmt sortPackageJson must not be disabled" : null,
 	]);
+	const ignored = Array.isArray(oxfmtConfig.ignorePatterns) ? oxfmtConfig.ignorePatterns : [];
+	for (const pattern of ignored) {
+		if (typeof pattern === "string" && pattern !== "package-lock.json") {
+			violations.push(`unexpected oxfmt ignorePattern: ${pattern}`);
+		}
+	}
+	return violations;
 }
 
 interface DisableDirective {
@@ -229,39 +373,95 @@ interface DisableDirective {
 	id: string;
 }
 
-function disableDirectives(sourceFiles: string[]): DisableDirective[] {
+function inspectDirectiveLine(
+	file: string,
+	lineNumber: number,
+	line: string,
+): { directive?: DisableDirective; violation?: Violation } {
+	if (/(?:\/\/|\/\*)\s*eslint-disable/i.test(line)) {
+		return { violation: `prohibited eslint-disable directive at ${file}:${lineNumber}` };
+	}
+	if (!/(?:\/\/|\/\*)\s*oxlint-disable/.test(line)) {
+		return {};
+	}
+	const match = DIRECTIVE_PATTERN.exec(line);
+	if (match?.[1] === undefined || match[2] === undefined) {
+		return {
+			violation: `undocumented or non-single-line oxlint-disable directive at ${file}:${lineNumber}`,
+		};
+	}
+	return { directive: { file, rule: match[1], id: match[2] } };
+}
+
+function scanSourceDirectives(sourceFiles: string[]): {
+	directives: DisableDirective[];
+	violations: Violation[];
+} {
 	const directives: DisableDirective[] = [];
+	const violations: Violation[] = [];
 	for (const file of sourceFiles) {
-		const text = readFileSync(join(root, file), "utf8");
-		const pattern = /oxlint-disable-next-line\s+(\S+)\s+--\s+(QX-\d+)/g;
-		for (const match of text.matchAll(pattern)) {
-			const rule = match[1];
-			const id = match[2];
-			if (rule !== undefined && id !== undefined) {
-				directives.push({ file, rule, id });
+		const lines = readFileSync(join(root, file), "utf8").split("\n");
+		for (const [index, line] of lines.entries()) {
+			const result = inspectDirectiveLine(file, index + 1, line);
+			if (result.violation !== undefined) {
+				violations.push(result.violation);
+			} else if (result.directive !== undefined) {
+				directives.push(result.directive);
 			}
 		}
 	}
-	return directives;
+	return { directives, violations };
 }
 
-function exceptionViolations(sourceFiles: string[]): Violation[] {
-	const violations: Violation[] = [];
-	const manifest = exceptions.exceptions;
-	const qx002 = manifest["QX-002"];
-	const recorded = new Set(qx002.sites.map((site) => `${site.file} ${qx002.rule}`));
-	const directives = disableDirectives(sourceFiles);
-	for (const directive of directives) {
-		const key = `${directive.file} ${directive.rule}`;
-		if (!(directive.id in manifest)) {
-			violations.push(`unknown exception id ${directive.id} in ${directive.file}`);
-		} else if (!recorded.has(key)) {
-			violations.push(`unrecorded disable directive ${directive.rule} in ${directive.file}`);
+interface RecordedSite {
+	id: string;
+	rule: string;
+	file: string;
+}
+
+function recordedSitesFromManifest(manifest: JsonRecord): {
+	sites: RecordedSite[];
+	expectedCounts: Map<string, number>;
+} {
+	const sites: RecordedSite[] = [];
+	const expectedCounts = new Map<string, number>();
+	for (const [id, record] of Object.entries(manifest)) {
+		if (!isRecord(record) || record.kind !== "site-directive" || typeof record.rule !== "string") {
+			continue;
+		}
+		const entries = Array.isArray(record.sites) ? record.sites : [];
+		expectedCounts.set(`${id} ${record.rule}`, entries.length);
+		for (const entry of entries) {
+			if (isRecord(entry) && typeof entry.file === "string") {
+				sites.push({ id, rule: record.rule, file: entry.file });
+			}
 		}
 	}
-	const siteCount = directives.filter((directive) => directive.id === "QX-002").length;
-	if (siteCount !== qx002.sites.length) {
-		violations.push(`QX-002 records ${qx002.sites.length} site(s) but source carries ${siteCount}`);
+	return { sites, expectedCounts };
+}
+
+function exceptionViolations(sourceFiles: string[], manifest: JsonRecord): Violation[] {
+	const { directives, violations } = scanSourceDirectives(sourceFiles);
+	const { sites, expectedCounts } = recordedSitesFromManifest(manifest);
+	for (const site of sites) {
+		const hasMatch = directives.some(
+			(d) => d.id === site.id && d.file === site.file && d.rule === site.rule,
+		);
+		if (!hasMatch) {
+			violations.push(`recorded site ${site.id} (${site.rule}) missing in ${site.file}`);
+		}
+	}
+	for (const d of directives) {
+		if (!expectedCounts.has(`${d.id} ${d.rule}`)) {
+			violations.push(`unrecorded disable directive ${d.rule} (${d.id}) in ${d.file}`);
+		}
+	}
+	for (const [key, expected] of expectedCounts) {
+		const [id, rule] = key.split(" ");
+		const actual = directives.filter((d) => d.id === id && d.rule === rule).length;
+		if (actual !== expected) {
+			violations.push(`${key} records ${expected} site(s) but source carries ${actual}`);
+		}
 	}
 	return violations;
 }
@@ -279,40 +479,83 @@ function maintainedSourceFiles(): string[] {
 	return files.sort();
 }
 
-function coveredByTsconfig(file: string): boolean {
-	return file.endsWith(".ts") && (!file.includes("/") || file.startsWith("scripts/"));
+function tscCoveredFiles(): Set<string> {
+	const tscBin = join(root, "node_modules", ".bin", "tsc");
+	const output = execFileSync(tscBin, ["--showConfig"], { cwd: root, encoding: "utf8" });
+	const parsed: unknown = JSON.parse(output);
+	if (!isRecord(parsed) || !Array.isArray(parsed.files)) {
+		return new Set();
+	}
+	return new Set(
+		parsed.files
+			.filter((entry): entry is string => typeof entry === "string")
+			.map((entry) => relative(root, join(root, entry)).replaceAll("\\", "/")),
+	);
 }
 
-function coverageViolations(): Violation[] {
+function oxlintCoveredFiles(): Set<string> {
+	const oxlintBin = join(root, "node_modules", ".bin", "oxlint");
+	const output = execFileSync(oxlintBin, ["--debug=files", "."], { cwd: root, encoding: "utf8" });
+	return new Set(
+		output
+			.split("\n")
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0),
+	);
+}
+
+function coverageViolations(sourceFiles: string[], oxlintConfig: JsonRecord): Violation[] {
 	const violations: Violation[] = [];
-	for (const file of maintainedSourceFiles()) {
-		if (!coveredByTsconfig(file)) {
-			violations.push(`${file} is maintained source outside compiler coverage`);
-		}
+	if (existsSync(join(root, "docs", "quality", "standard.md"))) {
+		violations.push("stale vendored docs/quality/standard.md must remain retired");
 	}
 	if ("ignorePatterns" in oxlintConfig) {
 		violations.push(".oxlintrc.json must not ignore maintained source");
+	}
+	const compiled = tscCoveredFiles();
+	const linted = oxlintCoveredFiles();
+	for (const file of sourceFiles) {
+		if (!compiled.has(file)) {
+			violations.push(`${file} is outside tsconfig.json coverage`);
+		}
+		if (!linted.has(file)) {
+			violations.push(`${file} is outside oxlint coverage`);
+		}
 	}
 	return violations;
 }
 
 function main(): void {
+	const oxlintConfig = readJsonRecord(".oxlintrc.json");
+	const oxfmtConfig = readJsonRecord(".oxfmtrc.json");
+	const exceptionsManifest = readJsonRecord("docs/quality/exceptions.json");
+	const rules = isRecord(oxlintConfig.rules) ? oxlintConfig.rules : {};
+	const manifest = isRecord(exceptionsManifest.exceptions) ? exceptionsManifest.exceptions : {};
 	const sourceFiles = maintainedSourceFiles();
 
-	assert.deepEqual(
-		configViolations(oxlintConfig),
-		[],
-		"lint policy drifted from the adopted baseline",
-	);
-	assert.deepEqual(formatterViolations(), [], "formatter policy drifted from the adopted baseline");
-	assert.deepEqual(
-		exceptionViolations(sourceFiles),
-		[],
-		"recorded exceptions drifted from the source",
-	);
-	assert.deepEqual(coverageViolations(), [], "maintained source coverage drifted");
+	const lintViolations = [
+		...globalOptionViolations(oxlintConfig),
+		...categoryAndPluginViolations(oxlintConfig),
+		...structuralFloorViolations(rules),
+		...safetyFloorViolations(rules),
+		...offRuleViolations(rules),
+		...overrideViolations(oxlintConfig),
+	];
 
-	console.log("quality policy verified: baseline integrity, source coverage, recorded exceptions");
+	assert.deepEqual(lintViolations, [], "lint policy fell below baseline floor");
+	assert.deepEqual(formatterViolations(oxfmtConfig), [], "formatter policy drifted");
+	assert.deepEqual(
+		exceptionViolations(sourceFiles, manifest),
+		[],
+		"directive policy or exception manifest drifted",
+	);
+	assert.deepEqual(
+		coverageViolations(sourceFiles, oxlintConfig),
+		[],
+		"maintained source coverage drifted",
+	);
+
+	console.log("quality policy verified: baseline floor, source coverage, directive policy");
 }
 
 main();

@@ -1,6 +1,6 @@
 /**
  * Runs every acceptance gate independently and aggregates the results, so one
- * failing gate does not hide another (docs/quality/standard.md, Section 8).
+ * failing gate does not hide another.
  */
 import { spawnSync } from "node:child_process";
 

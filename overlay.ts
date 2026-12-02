@@ -172,9 +172,8 @@ export class CtxOverlay implements Component {
 	render(width: number): string[] {
 		const w = Math.max(width, 0);
 		if (this.cachedWidth !== w || this.cachedExpanded !== this.expanded) {
-			const built = this.buildLines(w);
-			this.cachedHeader = built.header;
-			this.cachedBody = built.body;
+			this.cachedHeader = this.buildHeader(w);
+			this.cachedBody = this.buildBody(w);
 			this.cachedWidth = w;
 			this.cachedExpanded = this.expanded;
 		}
@@ -195,10 +194,6 @@ export class CtxOverlay implements Component {
 	private pad(line: string, width: number): string {
 		// Full-width background fill so transcript text doesn't bleed through.
 		return this.theme.bg("customMessageBg", truncateToWidth(` ${line}`, width, "...", true));
-	}
-
-	private buildLines(width: number): { header: string[]; body: string[] } {
-		return { header: this.buildHeader(width), body: this.buildBody(width) };
 	}
 
 	private buildHeader(width: number): string[] {
