@@ -10,9 +10,10 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
 
 const policyScript = "scripts/verify-quality-policy.ts";
 const pluginScript = "scripts/oxlint-suppressions-plugin.mjs";
@@ -38,12 +39,16 @@ function createPolicyFixture({
 	config = lintConfig,
 	configName = ".oxlintrc.json",
 	exceptions = '{"exceptions":{}}',
+	filename = "source.ts",
 	source = "export const value = 1;\n",
+	extraFiles = {},
 }: {
 	config?: string;
 	configName?: string;
 	exceptions?: string;
+	filename?: string;
 	source?: string;
+	extraFiles?: Record<string, string>;
 } = {}) {
 	const fixture = mkdtempDisposableSync(join(tmpdir(), "pi-ctx-info-policy-"));
 	const { path } = fixture;
@@ -59,7 +64,12 @@ function createPolicyFixture({
 	);
 	writeFileSync(join(path, "docs", "quality", "exceptions.json"), exceptions);
 	writeFileSync(join(path, configName), config);
-	writeFileSync(join(path, "source.ts"), source);
+	mkdirSync(dirname(join(path, filename)), { recursive: true });
+	writeFileSync(join(path, filename), source);
+	for (const [extraPath, content] of Object.entries(extraFiles)) {
+		mkdirSync(dirname(join(path, extraPath)), { recursive: true });
+		writeFileSync(join(path, extraPath), content);
+	}
 	return fixture;
 }
 
@@ -70,14 +80,16 @@ function runPolicy(options: Parameters<typeof createPolicyFixture>[0] = {}) {
 
 function runPluginLint({
 	source,
+	filename = "source.ts",
 	exceptions = recordedFixtureException,
 }: {
 	source: string;
+	filename?: string;
 	exceptions?: string;
 }) {
-	using fixture = createPolicyFixture({ source, exceptions });
+	using fixture = createPolicyFixture({ filename, source, exceptions });
 	const oxlintBin = join(fixture.path, "node_modules", ".bin", "oxlint");
-	return spawnSync(oxlintBin, ["--deny-warnings", "source.ts"], {
+	return spawnSync(oxlintBin, ["--deny-warnings", filename], {
 		cwd: fixture.path,
 		encoding: "utf8",
 	});
@@ -326,4 +338,104 @@ nodeTest("policy reports malformed lint JSONC as a configuration failure", () =>
 		stderr,
 		/^lint policy fell below baseline floor:\n- \.oxlintrc\.json: invalid JSONC \(ValueExpected at offset \d+\)\n$/,
 	);
+});
+
+nodeTest("native directive plugin rejects @ts-* suppression comments in checked JS files", () => {
+	const cases = [
+		{
+			name: "@ts-nocheck in .mjs",
+			filename: "scripts/sample.mjs",
+			source: "// @ts-nocheck\nexport const value = 1;\n",
+		},
+		{
+			name: "@ts-ignore in .mjs",
+			filename: "scripts/sample.mjs",
+			source: "// @ts-ignore\nexport const value = 1;\n",
+		},
+		{
+			name: "@ts-expect-error in .mjs",
+			filename: "scripts/sample.mjs",
+			source: "// @ts-expect-error reason\nexport const value = 1;\n",
+		},
+		{
+			name: "block @ts-ignore in .cjs",
+			filename: "scripts/sample.cjs",
+			source: "/* @ts-ignore */\nmodule.exports = 1;\n",
+		},
+		{
+			name: "multiline block @ts-nocheck in .js",
+			filename: "scripts/sample.js",
+			source: "/*\n * @ts-nocheck\n */\nexport const value = 1;\n",
+		},
+	];
+	for (const testCase of cases) {
+		const result = runPluginLint({
+			filename: testCase.filename,
+			exceptions: '{"exceptions":{}}',
+			source: testCase.source,
+		});
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `${testCase.name}: expected failure, got:\n${output}`);
+		assert.match(
+			output,
+			/TypeScript suppression comments \(@ts-ignore, @ts-nocheck, @ts-expect-error\) are forbidden in checked JS files\./,
+			testCase.name,
+		);
+	}
+});
+
+nodeTest("native directive plugin allows @ts-check and prose mentions in checked JS files", () => {
+	const result = runPluginLint({
+		filename: "scripts/sample.mjs",
+		exceptions: '{"exceptions":{}}',
+		source: [
+			"// @ts-check",
+			"// Never add @ts-ignore or @ts-nocheck here.",
+			'export const text = "// @ts-expect-error";',
+			"",
+		].join("\n"),
+	});
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+nodeTest("policy rejects uncompiled source files in subdirectories", () => {
+	for (const extraPath of ["lib/untracked.ts", "scripts/nested/helper.mjs"]) {
+		const { status, stderr } = runPolicy({
+			extraFiles: { [extraPath]: "export const value = 1;\n" },
+		});
+		assert.equal(status, 1, `expected coverage failure for ${extraPath}`);
+		assert.match(
+			stderr,
+			new RegExp(`${extraPath.replace(".", "\\.")} is outside tsconfig\\.json coverage`),
+		);
+	}
+});
+
+nodeTest("policy rejects weakening typescript/ban-ts-comment", () => {
+	const parseErrors: ParseError[] = [];
+	const parsed: unknown = parseJsonc(lintConfig, parseErrors, { allowTrailingComma: true });
+	assert.equal(
+		parseErrors.length,
+		0,
+		parseErrors.map((err) => printParseErrorCode(err.error)).join(", "),
+	);
+	assert.ok(
+		typeof parsed === "object" &&
+			parsed !== null &&
+			"rules" in parsed &&
+			typeof parsed.rules === "object" &&
+			parsed.rules !== null,
+	);
+	const weakened = { ...parsed, rules: { ...parsed.rules, "typescript/ban-ts-comment": "off" } };
+	for (const config of [
+		JSON.stringify(weakened),
+		`// JSONC comment\n${JSON.stringify(weakened, null, 2).replace(/\}\s*$/, ",\n}")}`,
+	]) {
+		const { status, stderr } = runPolicy({ config });
+		assert.equal(status, 1);
+		assert.match(
+			stderr,
+			/typescript\/ban-ts-comment must ban ts-expect-error, ts-ignore, and ts-nocheck at error/,
+		);
+	}
 });
