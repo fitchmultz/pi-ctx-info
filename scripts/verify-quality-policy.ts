@@ -53,7 +53,7 @@ const STRICT_BOOL_FALSE_FLAGS: readonly string[] = [
 
 const ALLOWED_NODE_TEST_ALIASES = new Set(["nodeTest", "nodeIt", "nodeDescribe", "nodeSuite"]);
 const SOURCE_PATTERN = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
-const MAINTAINED_DIRECTORIES = [".", "scripts"];
+const SKIP_DIRECTORIES = new Set([".git", "node_modules"]);
 const OXLINT_CONFIG_NAMES = [".oxlintrc.json", ".oxlintrc.jsonc"];
 const DIRECTIVE_PLUGIN_PATH = "./scripts/oxlint-suppressions-plugin.mjs";
 const DIRECTIVE_POLICY_RULE = "repo-policy/documented-disables";
@@ -294,6 +294,21 @@ function promiseAndCycleViolations(rules: JsonRecord): Violation[] {
 	];
 }
 
+function banTsCommentViolation(rules: JsonRecord): Violation | null {
+	const rule = parseRule(rules, "typescript/ban-ts-comment");
+	if (
+		rule === null ||
+		rule.severity !== "error" ||
+		rule.options === undefined ||
+		rule.options["ts-expect-error"] !== true ||
+		rule.options["ts-ignore"] !== true ||
+		rule.options["ts-nocheck"] !== true
+	) {
+		return "typescript/ban-ts-comment must ban ts-expect-error, ts-ignore, and ts-nocheck at error";
+	}
+	return null;
+}
+
 function safetyFloorViolations(rules: JsonRecord): Violation[] {
 	const paramReassign = parseRule(rules, "no-param-reassign");
 	const propsRestricted =
@@ -315,6 +330,7 @@ function safetyFloorViolations(rules: JsonRecord): Violation[] {
 				parseRule(rules, "typescript/no-unsafe-type-assertion")?.severity,
 				"error",
 			),
+			banTsCommentViolation(rules),
 			checkEqual("eqeqeq", parseRule(rules, "eqeqeq")?.raw, ["error", "always"]),
 			checkEqual(
 				"no-implicit-coercion",
@@ -476,16 +492,24 @@ function exceptionViolations(
 	return violations;
 }
 
-function maintainedSourceFiles(): string[] {
-	const files: string[] = [];
-	for (const directory of MAINTAINED_DIRECTORIES) {
-		const absolute = directory === "." ? root : join(root, directory);
-		for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-			if (entry.isFile() && SOURCE_PATTERN.test(entry.name)) {
-				files.push(directory === "." ? entry.name : `${directory}/${entry.name}`);
-			}
+function collectMaintainedSourceFiles(directory: string, files: string[]): void {
+	const absolute = directory === "" ? root : join(root, directory);
+	for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+		if (SKIP_DIRECTORIES.has(entry.name)) {
+			continue;
+		}
+		const relPath = directory === "" ? entry.name : `${directory}/${entry.name}`;
+		if (entry.isDirectory()) {
+			collectMaintainedSourceFiles(relPath, files);
+		} else if (entry.isFile() && SOURCE_PATTERN.test(entry.name)) {
+			files.push(relPath);
 		}
 	}
+}
+
+function maintainedSourceFiles(): string[] {
+	const files: string[] = [];
+	collectMaintainedSourceFiles("", files);
 	return files.sort();
 }
 

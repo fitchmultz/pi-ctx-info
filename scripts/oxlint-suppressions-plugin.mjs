@@ -8,6 +8,9 @@ const SELF_TARGETS = new Set([POLICY_RULE, "repo-policy", "repo-policy/*", "*"])
 const RUST_DIRECTIVE_COMMENT =
 	/^[\p{White_Space}\uFEFF]*(?:oxlint|eslint)-(?:disable(?:(?:-next)?-line)?|enable)(?:[\p{White_Space}\uFEFF]|$)/u;
 const MISMATCH_WHITESPACE = /[\u0085\uFEFF]/u;
+const JS_FILE = /\.[cm]?jsx?$/iu;
+const TS_SUPPRESSION_COMMENT =
+	/(?:^|\r?\n|[\u2028\u2029])[\s/*]*@ts-(?:ignore|nocheck|expect-error)/u;
 const repoRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const manifestPath = join(repoRoot, "docs", "quality", "exceptions.json");
 
@@ -180,10 +183,29 @@ function checkHiddenDirectiveComments(context, directiveNodes) {
 
 /**
  * @param {import("@oxlint/plugins").Context} context
+ */
+function checkJsTsComments(context) {
+	if (!JS_FILE.test(context.filename)) {
+		return;
+	}
+	for (const comment of context.sourceCode.getAllComments()) {
+		if (TS_SUPPRESSION_COMMENT.test(comment.value)) {
+			context.report({
+				node: comment,
+				message:
+					"TypeScript suppression comments (@ts-ignore, @ts-nocheck, @ts-expect-error) are forbidden in checked JS files.",
+			});
+		}
+	}
+}
+
+/**
+ * @param {import("@oxlint/plugins").Context} context
  * @param {RecordedManifest} recorded
  * @param {import("@oxlint/plugins").ESTree.Program} programNode
  */
 function verifyFileDirectives(context, recorded, programNode) {
+	checkJsTsComments(context);
 	const { directives, problems } = context.sourceCode.getDisableDirectives();
 	for (const problem of problems) {
 		throw new Error(`${problem.message} (${context.filename})`);
