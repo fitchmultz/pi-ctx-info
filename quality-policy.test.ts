@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
 
 const policyScript = "scripts/verify-quality-policy.ts";
 const pluginScript = "scripts/oxlint-suppressions-plugin.mjs";
@@ -411,7 +412,13 @@ nodeTest("policy rejects uncompiled source files in subdirectories", () => {
 });
 
 nodeTest("policy rejects weakening typescript/ban-ts-comment", () => {
-	const parsed: unknown = JSON.parse(lintConfig);
+	const parseErrors: ParseError[] = [];
+	const parsed: unknown = parseJsonc(lintConfig, parseErrors, { allowTrailingComma: true });
+	assert.equal(
+		parseErrors.length,
+		0,
+		parseErrors.map((err) => printParseErrorCode(err.error)).join(", "),
+	);
 	assert.ok(
 		typeof parsed === "object" &&
 			parsed !== null &&
@@ -420,10 +427,15 @@ nodeTest("policy rejects weakening typescript/ban-ts-comment", () => {
 			parsed.rules !== null,
 	);
 	const weakened = { ...parsed, rules: { ...parsed.rules, "typescript/ban-ts-comment": "off" } };
-	const { status, stderr } = runPolicy({ config: JSON.stringify(weakened) });
-	assert.equal(status, 1);
-	assert.match(
-		stderr,
-		/typescript\/ban-ts-comment must ban ts-expect-error, ts-ignore, and ts-nocheck at error/,
-	);
+	for (const config of [
+		JSON.stringify(weakened),
+		`// JSONC comment\n${JSON.stringify(weakened, null, 2).replace(/\}\s*$/, ",\n}")}`,
+	]) {
+		const { status, stderr } = runPolicy({ config });
+		assert.equal(status, 1);
+		assert.match(
+			stderr,
+			/typescript\/ban-ts-comment must ban ts-expect-error, ts-ignore, and ts-nocheck at error/,
+		);
+	}
 });
