@@ -58,6 +58,7 @@ const OXLINT_CONFIG_NAMES = [".oxlintrc.json", ".oxlintrc.jsonc"];
 const DIRECTIVE_PLUGIN_PATH = "./scripts/oxlint-suppressions-plugin.mjs";
 const DIRECTIVE_POLICY_RULE = "repo-policy/documented-disables";
 const EXCEPTION_KEY_PATTERN = /^QX-[A-Z0-9-]+$/u;
+const SINGLE_RULE_PATTERN = /^[a-z0-9-]+(?:\/[a-z0-9-]+)?$/u;
 
 function isRecord(value: unknown): value is JsonRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -423,7 +424,7 @@ function isValidSiteDirectiveRecord(
 		isRecord(record) &&
 		record.kind === "site-directive" &&
 		typeof record.rule === "string" &&
-		record.rule.length > 0 &&
+		SINGLE_RULE_PATTERN.test(record.rule) &&
 		typeof record.record === "string" &&
 		record.record.length > 0 &&
 		typeof record.summary === "string" &&

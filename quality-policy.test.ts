@@ -131,6 +131,12 @@ nodeTest("native directive plugin rejects directive bypasses and missing or unkn
 			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
 		},
 		{
+			name: "whitespace-separated multi-rule disable-next-line",
+			source:
+				"// oxlint-disable-next-line eslint/no-debugger eslint/no-var -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
 			name: "blanket directive",
 			source: "// oxlint-disable-next-line -- QX-001: fixture reason\ndebugger;\n",
 			pattern: /Blanket or self-targeted lint directive/,
@@ -266,6 +272,25 @@ nodeTest("policy rejects exception manifest referencing a missing or unlinted fi
 				`recorded site QX-001 \\(eslint/no-debugger\\) references missing or unlinted ${file.replace(".", "\\.")}`,
 			),
 		);
+	}
+});
+
+nodeTest("policy rejects exception manifest rules containing whitespace or commas", () => {
+	for (const rule of ["eslint/no-debugger eslint/no-var", "eslint/no-debugger,eslint/no-var"]) {
+		const exceptions = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule,
+					record: "docs/quality/records.md",
+					summary: "fixture with combined rule string",
+					sites: [{ file: "index.ts" }],
+				},
+			},
+		});
+		const { status, stderr } = runPolicy({ exceptions });
+		assert.equal(status, 1, `expected failure for rule ${rule}`);
+		assert.match(stderr, /malformed exception manifest entry: QX-001/);
 	}
 });
 
