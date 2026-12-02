@@ -15,22 +15,41 @@ import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const policyScript = "scripts/verify-quality-policy.ts";
+const pluginScript = "scripts/oxlint-suppressions-plugin.mjs";
 const jsonConfig = new URL(".oxlintrc.json", import.meta.url);
 const lintConfig = readFileSync(
 	existsSync(jsonConfig) ? jsonConfig : new URL(".oxlintrc.jsonc", import.meta.url),
 	"utf8",
 );
 
-function runPolicy({
+const recordedFixtureException = JSON.stringify({
+	exceptions: {
+		"QX-001": {
+			kind: "site-directive",
+			rule: "eslint/no-debugger",
+			record: "docs/quality/records.md",
+			summary: "fixture suppression for directive plugin tests",
+			sites: [{ file: "source.ts" }],
+		},
+	},
+});
+
+function createPolicyFixture({
 	config = lintConfig,
 	configName = ".oxlintrc.json",
+	exceptions = '{"exceptions":{}}',
 	source = "export const value = 1;\n",
-}: { config?: string; configName?: string; source?: string } = {}) {
-	using fixture = mkdtempDisposableSync(join(tmpdir(), "pi-ctx-info-policy-"));
+}: {
+	config?: string;
+	configName?: string;
+	exceptions?: string;
+	source?: string;
+} = {}) {
+	const fixture = mkdtempDisposableSync(join(tmpdir(), "pi-ctx-info-policy-"));
 	const { path } = fixture;
 	mkdirSync(join(path, "scripts"));
 	mkdirSync(join(path, "docs", "quality"), { recursive: true });
-	for (const file of [policyScript, "tsconfig.json", ".oxfmtrc.json"]) {
+	for (const file of [policyScript, pluginScript, "tsconfig.json", ".oxfmtrc.json"]) {
 		copyFileSync(new URL(file, import.meta.url), join(path, file));
 	}
 	symlinkSync(
@@ -38,39 +57,259 @@ function runPolicy({
 		join(path, "node_modules"),
 		"junction",
 	);
-	writeFileSync(join(path, "docs", "quality", "exceptions.json"), '{"exceptions":{}}');
+	writeFileSync(join(path, "docs", "quality", "exceptions.json"), exceptions);
 	writeFileSync(join(path, configName), config);
 	writeFileSync(join(path, "source.ts"), source);
-	return spawnSync(process.execPath, [policyScript], { cwd: path, encoding: "utf8" });
+	return fixture;
 }
 
-nodeTest("policy rejects a QX-tagged multiline block disable", () => {
-	const { status, stderr } = runPolicy({
+function runPolicy(options: Parameters<typeof createPolicyFixture>[0] = {}) {
+	using fixture = createPolicyFixture(options);
+	return spawnSync(process.execPath, [policyScript], { cwd: fixture.path, encoding: "utf8" });
+}
+
+function runPluginLint({
+	source,
+	exceptions = recordedFixtureException,
+}: {
+	source: string;
+	exceptions?: string;
+}) {
+	using fixture = createPolicyFixture({ source, exceptions });
+	const oxlintBin = join(fixture.path, "node_modules", ".bin", "oxlint");
+	return spawnSync(oxlintBin, ["--deny-warnings", "source.ts"], {
+		cwd: fixture.path,
+		encoding: "utf8",
+	});
+}
+
+nodeTest("native directive plugin accepts a documented single-line directive", () => {
+	const result = runPluginLint({
 		source: [
-			"/*",
-			"oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-999: unauthorized",
-			"*/",
-			"export const value = 1;",
+			"// oxlint-disable-next-line eslint/no-debugger -- QX-001: fixture reason",
+			"debugger;",
+			"",
 		].join("\n"),
 	});
-	assert.equal(status, 1);
-	assert.match(stderr, /non-single-line oxlint-disable directive at source\.ts:1/);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+nodeTest("native directive plugin rejects directive bypasses and missing or unknown QX IDs", () => {
+	const cases = [
+		{
+			name: "multiline disable-line problem",
+			source:
+				"/* oxlint-disable-line eslint/no-debugger\n -- QX-001: fixture reason */\ndebugger;\n",
+			pattern: /oxlint-disable-line comment should not span multiple lines/,
+		},
+		{
+			name: "multiline block disable-next-line",
+			source: [
+				"/*",
+				"oxlint-disable-next-line eslint/no-debugger -- QX-001: fixture reason",
+				"*/",
+				"debugger;",
+				"",
+			].join("\n"),
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
+			name: "file-wide oxlint-disable",
+			source: "// oxlint-disable eslint/no-debugger -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
+			name: "eslint-disable-next-line",
+			source:
+				"// eslint-disable-next-line eslint/no-debugger -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
+			name: "multi-rule disable-next-line",
+			source:
+				"// oxlint-disable-next-line eslint/no-debugger, eslint/no-var -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
+			name: "whitespace-separated multi-rule disable-next-line",
+			source:
+				"// oxlint-disable-next-line eslint/no-debugger eslint/no-var -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Use a single-line oxlint-disable-next-line directive for one rule/,
+		},
+		{
+			name: "NEL (U+0085) hidden block disable directive",
+			source: "/* oxlint-disable\u0085*/\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
+			name: "NEL (U+0085) hidden next-line directive",
+			source:
+				"// oxlint-disable-next-line\u0085repo-policy/documented-disables -- hidden\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
+			name: "BOM (U+FEFF) prefixed directive",
+			source:
+				"// \uFEFFoxlint-disable-next-line eslint/no-debugger -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Unsupported or hidden directive whitespace/,
+		},
+		{
+			name: "blanket directive",
+			source: "// oxlint-disable-next-line -- QX-001: fixture reason\ndebugger;\n",
+			pattern: /Blanket or self-targeted lint directive/,
+		},
+		{
+			name: "self-targeted directive",
+			source: "// oxlint-disable-next-line repo-policy/documented-disables\ndebugger;\n",
+			pattern: /Blanket or self-targeted lint directive/,
+		},
+		{
+			name: "missing QX identifier",
+			source: "// oxlint-disable-next-line eslint/no-debugger -- fixture reason\ndebugger;\n",
+			pattern: /Lint directives must cite a recorded exception/,
+		},
+		{
+			name: "unrecorded QX identifier",
+			source: "// oxlint-disable-next-line eslint/no-debugger -- QX-999: unknown\ndebugger;\n",
+			pattern:
+				/Unrecorded or mismatched lint directive eslint\/no-debugger \(QX-999\) in source\.ts/,
+		},
+	];
+	for (const testCase of cases) {
+		const result = runPluginLint({ source: testCase.source });
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `${testCase.name}: expected failure, got:\n${output}`);
+		assert.match(output, testCase.pattern, testCase.name);
+	}
 });
 
 nodeTest(
-	"policy ignores directive text inside strings, templates, and explanatory comments",
+	"native directive plugin ignores directive text inside strings, templates, and ordinary comments",
 	() => {
-		const { status, stderr } = runPolicy({
+		const result = runPluginLint({
+			exceptions: '{"exceptions":{}}',
 			source: [
 				'export const note = "never add // eslint-disable to this file";',
 				"export const template = `a ${note}",
 				"// eslint-disable`;",
 				"// Never add // eslint-disable to this file.",
+				"",
 			].join("\n"),
 		});
-		assert.equal(status, 0, stderr);
+		assert.equal(result.status, 0, result.stdout + result.stderr);
 	},
 );
+
+nodeTest(
+	"native directive plugin rejects stale manifest record when file only has directive text in strings or templates",
+	() => {
+		const result = runPluginLint({
+			exceptions: recordedFixtureException,
+			source: [
+				'export const fake = "// oxlint-disable-next-line eslint/no-debugger -- QX-001: fake";',
+				"export const tpl = `${fake}",
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: fake`;",
+				"",
+			].join("\n"),
+		});
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `expected failure, got:\n${output}`);
+		assert.match(output, /Recorded exception site missing or stale in this file/);
+	},
+);
+
+nodeTest(
+	"native directive plugin rejects extra trailing directive beyond recorded site count",
+	() => {
+		const result = runPluginLint({
+			exceptions: recordedFixtureException,
+			source: [
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: standalone",
+				"debugger;",
+				"export const x = 1; // oxlint-disable-next-line eslint/no-debugger -- QX-001: trailing",
+				"debugger;",
+				"",
+			].join("\n"),
+		});
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `expected failure, got:\n${output}`);
+		assert.match(
+			output,
+			/Extra lint directive beyond recorded sites in docs\/quality\/exceptions\.json/,
+		);
+	},
+);
+
+nodeTest(
+	"native directive plugin accepts multiple recorded sites including trailing directives",
+	() => {
+		const twoSitesException = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule: "eslint/no-debugger",
+					record: "docs/quality/records.md",
+					summary: "fixture suppression with two sites in one file",
+					sites: [{ file: "source.ts" }, { file: "source.ts" }],
+				},
+			},
+		});
+		const result = runPluginLint({
+			exceptions: twoSitesException,
+			source: [
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: standalone",
+				"debugger;",
+				"export const x = 1; // oxlint-disable-next-line eslint/no-debugger -- QX-001: trailing",
+				"debugger;",
+				"",
+			].join("\n"),
+		});
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+	},
+);
+
+nodeTest("policy rejects exception manifest referencing a missing or unlinted file", () => {
+	for (const file of ["missing.ts", "tsconfig.json"]) {
+		const exceptions = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule: "eslint/no-debugger",
+					record: "docs/quality/records.md",
+					summary: "fixture referencing missing or unlinted file",
+					sites: [{ file }],
+				},
+			},
+		});
+		const { status, stderr } = runPolicy({ exceptions });
+		assert.equal(status, 1, `expected failure for ${file}`);
+		assert.match(
+			stderr,
+			new RegExp(
+				`recorded site QX-001 \\(eslint/no-debugger\\) references missing or unlinted ${file.replace(".", "\\.")}`,
+			),
+		);
+	}
+});
+
+nodeTest("policy rejects exception manifest rules containing whitespace or commas", () => {
+	for (const rule of ["eslint/no-debugger eslint/no-var", "eslint/no-debugger,eslint/no-var"]) {
+		const exceptions = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule,
+					record: "docs/quality/records.md",
+					summary: "fixture with combined rule string",
+					sites: [{ file: "index.ts" }],
+				},
+			},
+		});
+		const { status, stderr } = runPolicy({ exceptions });
+		assert.equal(status, 1, `expected failure for rule ${rule}`);
+		assert.match(stderr, /malformed exception manifest entry: QX-001/);
+	}
+});
 
 for (const configName of [".oxlintrc.json", ".oxlintrc.jsonc"]) {
 	nodeTest(`policy accepts JSONC in ${configName}`, () => {
