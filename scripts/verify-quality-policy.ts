@@ -3,7 +3,7 @@
  * Engineering Standard (https://fitchhub.com/standards/oxlint-oxfmt.md):
  * - Baseline-floor lint and formatter integrity (not a strictness ceiling)
  * - Native compiler (tsc) and linter (oxlint --debug=files) coverage of maintained source
- * - Single-line documented disable directive policy and exception manifest sync
+ * - Native directive-plugin configuration and exception manifest integrity
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,7 +11,6 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, type ParseError, printParseErrorCode } from "jsonc-parser";
-import { type Comment, parseSync } from "oxc-parser";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -56,11 +55,11 @@ const ALLOWED_NODE_TEST_ALIASES = new Set(["nodeTest", "nodeIt", "nodeDescribe",
 const SOURCE_PATTERN = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const MAINTAINED_DIRECTORIES = [".", "scripts"];
 const OXLINT_CONFIG_NAMES = [".oxlintrc.json", ".oxlintrc.jsonc"];
-// Oxlint checks the first token of the comment, after Unicode whitespace.
-const DISABLE_DIRECTIVE =
-	/^\p{White_Space}*(eslint|oxlint)-disable(?:-next-line|-line)?(?=\p{White_Space}|$)/u;
-const DOCUMENTED_NEXT_LINE =
-	/^\p{White_Space}*oxlint-disable-next-line\p{White_Space}+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\p{White_Space}+--\s+(QX-\d+):\s+\S/u;
+const DIRECTIVE_PLUGIN_PATH = "./scripts/oxlint-suppressions-plugin.mjs";
+const DIRECTIVE_POLICY_RULE = "repo-policy/documented-disables";
+const EXCEPTION_KEY_PATTERN = /^QX-[A-Z0-9-]+$/u;
+const RECORDED_DIRECTIVE_LINE =
+	/^\s*(?:\/\/|\/\*)\s*oxlint-disable-next-line\s+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\s+--\s+(QX-[A-Z0-9-]+):\s+\S/u;
 
 function isRecord(value: unknown): value is JsonRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -173,10 +172,18 @@ function globalOptionViolations(config: JsonRecord): Violation[] {
 function categoryAndPluginViolations(config: JsonRecord): Violation[] {
 	const categories = isRecord(config.categories) ? config.categories : {};
 	const plugins = Array.isArray(config.plugins) ? config.plugins : [];
+	const jsPlugins = Array.isArray(config.jsPlugins) ? config.jsPlugins : [];
+	const rules = isRecord(config.rules) ? config.rules : {};
 	const violations = compact([
 		checkEqual("categories.correctness", categories.correctness, "error"),
 		checkEqual("categories.suspicious", categories.suspicious, "error"),
 		checkEqual("categories.perf", categories.perf, "error"),
+		jsPlugins.includes(DIRECTIVE_PLUGIN_PATH)
+			? null
+			: `jsPlugins must include ${DIRECTIVE_PLUGIN_PATH}`,
+		parseRule(rules, DIRECTIVE_POLICY_RULE)?.severity === "error"
+			? null
+			: `${DIRECTIVE_POLICY_RULE} must be enabled at error`,
 	]);
 	for (const plugin of BASE_PLUGINS) {
 		if (!plugins.includes(plugin)) {
@@ -405,111 +412,98 @@ function formatterViolations(oxfmtConfig: JsonRecord): Violation[] {
 	return violations;
 }
 
-interface DisableDirective {
-	file: string;
-	rule: string;
-	id: string;
-}
-
-type DirectiveResult =
-	| { kind: "directive"; directive: DisableDirective }
-	| { kind: "invalid"; violation: Violation };
-
-function inspectDirectiveComment(
-	file: string,
-	source: string,
-	comment: Comment,
-): DirectiveResult | null {
-	const prefix = DISABLE_DIRECTIVE.exec(comment.value)?.[1];
-	if (prefix === undefined) {
-		return null;
-	}
-	const precedingLines = source.slice(0, comment.start).split(/\r\n|[\n\r\u2028\u2029]/u);
-	const lineNumber = precedingLines.length;
-	if (prefix === "eslint") {
-		return {
-			kind: "invalid",
-			violation: `prohibited eslint-disable directive at ${file}:${lineNumber}`,
-		};
-	}
-	const standaloneLine = comment.type === "Line" && precedingLines.at(-1)?.trim() === "";
-	const match = standaloneLine ? DOCUMENTED_NEXT_LINE.exec(comment.value) : null;
-	const [, rule, id] = match ?? [];
-	if (rule === undefined || id === undefined) {
-		return {
-			kind: "invalid",
-			violation: `undocumented or non-single-line oxlint-disable directive at ${file}:${lineNumber}`,
-		};
-	}
-	return { kind: "directive", directive: { file, rule, id } };
-}
-
-function scanSourceDirectives(sourceFiles: string[]): {
-	directives: DisableDirective[];
-	violations: Violation[];
-} {
-	const directives: DisableDirective[] = [];
-	const violations: Violation[] = [];
-	for (const file of sourceFiles) {
-		const source = readFileSync(join(root, file), "utf8");
-		for (const comment of parseSync(file, source).comments) {
-			const result = inspectDirectiveComment(file, source, comment);
-			if (result?.kind === "invalid") {
-				violations.push(result.violation);
-			} else if (result?.kind === "directive") {
-				directives.push(result.directive);
-			}
-		}
-	}
-	return { directives, violations };
-}
-
 interface RecordedSite {
 	id: string;
 	rule: string;
 	file: string;
 }
 
-function recordedSitesFromManifest(manifest: JsonRecord): {
+function countRecordedDirectives(file: string): Map<string, number> {
+	const counts = new Map<string, number>();
+	const lines = readFileSync(join(root, file), "utf8").split(/\r\n|[\n\r\u2028\u2029]/u);
+	for (const line of lines) {
+		const match = RECORDED_DIRECTIVE_LINE.exec(line);
+		const rule = match?.[1];
+		const id = match?.[2];
+		if (rule !== undefined && id !== undefined) {
+			const key = `${id} ${rule}`;
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+	}
+	return counts;
+}
+
+function isValidSiteDirectiveRecord(
+	record: unknown,
+): record is JsonRecord & { rule: string; record: string; summary: string; sites: unknown[] } {
+	return (
+		isRecord(record) &&
+		record.kind === "site-directive" &&
+		typeof record.rule === "string" &&
+		record.rule.length > 0 &&
+		typeof record.record === "string" &&
+		record.record.length > 0 &&
+		typeof record.summary === "string" &&
+		record.summary.length > 0 &&
+		Array.isArray(record.sites) &&
+		record.sites.length > 0
+	);
+}
+
+function validateManifestEntries(manifest: JsonRecord): {
 	sites: RecordedSite[];
 	expectedCounts: Map<string, number>;
+	violations: Violation[];
 } {
 	const sites: RecordedSite[] = [];
 	const expectedCounts = new Map<string, number>();
+	const violations: Violation[] = [];
 	for (const [id, record] of Object.entries(manifest)) {
-		if (!isRecord(record) || record.kind !== "site-directive" || typeof record.rule !== "string") {
+		if (!EXCEPTION_KEY_PATTERN.test(id)) {
+			violations.push(`invalid exception identifier: ${id}`);
+		}
+		if (!isValidSiteDirectiveRecord(record)) {
+			violations.push(`malformed exception manifest entry: ${id}`);
 			continue;
 		}
-		const entries = Array.isArray(record.sites) ? record.sites : [];
-		expectedCounts.set(`${id} ${record.rule}`, entries.length);
-		for (const entry of entries) {
-			if (isRecord(entry) && typeof entry.file === "string") {
-				sites.push({ id, rule: record.rule, file: entry.file });
+		let validSites = 0;
+		for (const entry of record.sites) {
+			if (!isRecord(entry) || typeof entry.file !== "string" || entry.file.length === 0) {
+				violations.push(`malformed site entry in ${id}`);
+				continue;
 			}
+			validSites += 1;
+			sites.push({ id, rule: record.rule, file: entry.file });
 		}
+		expectedCounts.set(`${id} ${record.rule}`, validSites);
 	}
-	return { sites, expectedCounts };
+	return { sites, expectedCounts, violations };
 }
 
 function exceptionViolations(sourceFiles: string[], manifest: JsonRecord): Violation[] {
-	const { directives, violations } = scanSourceDirectives(sourceFiles);
-	const { sites, expectedCounts } = recordedSitesFromManifest(manifest);
+	const { sites, expectedCounts, violations } = validateManifestEntries(manifest);
+	const sourceSet = new Set(sourceFiles);
+	const siteCountsByFile = new Map<string, Map<string, number>>();
 	for (const site of sites) {
-		const hasMatch = directives.some(
-			(d) => d.id === site.id && d.file === site.file && d.rule === site.rule,
-		);
-		if (!hasMatch) {
+		if (!sourceSet.has(site.file)) {
+			violations.push(`recorded site ${site.id} (${site.rule}) references missing ${site.file}`);
+			continue;
+		}
+		let fileCounts = siteCountsByFile.get(site.file);
+		if (fileCounts === undefined) {
+			fileCounts = countRecordedDirectives(site.file);
+			siteCountsByFile.set(site.file, fileCounts);
+		}
+		const key = `${site.id} ${site.rule}`;
+		if ((fileCounts.get(key) ?? 0) === 0) {
 			violations.push(`recorded site ${site.id} (${site.rule}) missing in ${site.file}`);
 		}
 	}
-	for (const d of directives) {
-		if (!expectedCounts.has(`${d.id} ${d.rule}`)) {
-			violations.push(`unrecorded disable directive ${d.rule} (${d.id}) in ${d.file}`);
-		}
-	}
 	for (const [key, expected] of expectedCounts) {
-		const [id, rule] = key.split(" ");
-		const actual = directives.filter((d) => d.id === id && d.rule === rule).length;
+		let actual = 0;
+		for (const fileCounts of siteCountsByFile.values()) {
+			actual += fileCounts.get(key) ?? 0;
+		}
 		if (actual !== expected) {
 			violations.push(`${key} records ${expected} site(s) but source carries ${actual}`);
 		}
@@ -606,18 +600,14 @@ function main(): number {
 
 	assert.deepEqual(lintViolations, [], "lint policy fell below baseline floor");
 	assert.deepEqual(formatterViolations(oxfmtConfig), [], "formatter policy drifted");
-	assert.deepEqual(
-		exceptionViolations(sourceFiles, manifest),
-		[],
-		"directive policy or exception manifest drifted",
-	);
+	assert.deepEqual(exceptionViolations(sourceFiles, manifest), [], "exception manifest drifted");
 	assert.deepEqual(
 		coverageViolations(sourceFiles, oxlintConfig, path),
 		[],
 		"maintained source coverage drifted",
 	);
 
-	console.log("quality policy verified: baseline floor, source coverage, directive policy");
+	console.log("quality policy verified: baseline floor, source coverage, exception manifest");
 	return 0;
 }
 

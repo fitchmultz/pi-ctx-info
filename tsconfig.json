@@ -16,9 +16,11 @@
 		"allowImportingTsExtensions": true,
 		"verbatimModuleSyntax": true,
 		"erasableSyntaxOnly": true,
+		"allowJs": true,
+		"checkJs": true,
 		"resolveJsonModule": true,
 		"skipLibCheck": true,
 		"types": ["node"]
 	},
-	"include": ["*.ts", "scripts/*.ts"]
+	"include": ["*.ts", "scripts/*.ts", "scripts/*.mjs"]
 }
