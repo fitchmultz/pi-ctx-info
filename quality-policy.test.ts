@@ -177,13 +177,96 @@ nodeTest(
 	},
 );
 
-nodeTest("policy rejects stale exception records missing from maintained source", () => {
-	const { status, stderr } = runPolicy({
-		exceptions: recordedFixtureException,
-		source: "export const value = 1;\n",
-	});
-	assert.equal(status, 1);
-	assert.match(stderr, /recorded site QX-001 \(eslint\/no-debugger\) missing in source\.ts/);
+nodeTest(
+	"native directive plugin rejects stale manifest record when file only has directive text in strings or templates",
+	() => {
+		const result = runPluginLint({
+			exceptions: recordedFixtureException,
+			source: [
+				'export const fake = "// oxlint-disable-next-line eslint/no-debugger -- QX-001: fake";',
+				"export const tpl = `${fake}",
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: fake`;",
+				"",
+			].join("\n"),
+		});
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `expected failure, got:\n${output}`);
+		assert.match(output, /Recorded exception site missing or stale in this file/);
+	},
+);
+
+nodeTest(
+	"native directive plugin rejects extra trailing directive beyond recorded site count",
+	() => {
+		const result = runPluginLint({
+			exceptions: recordedFixtureException,
+			source: [
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: standalone",
+				"debugger;",
+				"export const x = 1; // oxlint-disable-next-line eslint/no-debugger -- QX-001: trailing",
+				"debugger;",
+				"",
+			].join("\n"),
+		});
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, `expected failure, got:\n${output}`);
+		assert.match(
+			output,
+			/Extra lint directive beyond recorded sites in docs\/quality\/exceptions\.json/,
+		);
+	},
+);
+
+nodeTest(
+	"native directive plugin accepts multiple recorded sites including trailing directives",
+	() => {
+		const twoSitesException = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule: "eslint/no-debugger",
+					record: "docs/quality/records.md",
+					summary: "fixture suppression with two sites in one file",
+					sites: [{ file: "source.ts" }, { file: "source.ts" }],
+				},
+			},
+		});
+		const result = runPluginLint({
+			exceptions: twoSitesException,
+			source: [
+				"// oxlint-disable-next-line eslint/no-debugger -- QX-001: standalone",
+				"debugger;",
+				"export const x = 1; // oxlint-disable-next-line eslint/no-debugger -- QX-001: trailing",
+				"debugger;",
+				"",
+			].join("\n"),
+		});
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+	},
+);
+
+nodeTest("policy rejects exception manifest referencing a missing or unlinted file", () => {
+	for (const file of ["missing.ts", "tsconfig.json"]) {
+		const exceptions = JSON.stringify({
+			exceptions: {
+				"QX-001": {
+					kind: "site-directive",
+					rule: "eslint/no-debugger",
+					record: "docs/quality/records.md",
+					summary: "fixture referencing missing or unlinted file",
+					sites: [{ file }],
+				},
+			},
+		});
+		const { status, stderr } = runPolicy({ exceptions });
+		assert.equal(status, 1, `expected failure for ${file}`);
+		assert.match(
+			stderr,
+			new RegExp(
+				`recorded site QX-001 \\(eslint/no-debugger\\) references missing or unlinted ${file.replace(".", "\\.")}`,
+			),
+		);
+	}
 });
 
 for (const configName of [".oxlintrc.json", ".oxlintrc.jsonc"]) {

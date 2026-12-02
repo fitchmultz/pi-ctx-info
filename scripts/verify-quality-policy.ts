@@ -58,8 +58,6 @@ const OXLINT_CONFIG_NAMES = [".oxlintrc.json", ".oxlintrc.jsonc"];
 const DIRECTIVE_PLUGIN_PATH = "./scripts/oxlint-suppressions-plugin.mjs";
 const DIRECTIVE_POLICY_RULE = "repo-policy/documented-disables";
 const EXCEPTION_KEY_PATTERN = /^QX-[A-Z0-9-]+$/u;
-const RECORDED_DIRECTIVE_LINE =
-	/^\s*(?:\/\/|\/\*)\s*oxlint-disable-next-line\s+([a-z0-9-]+(?:\/[a-z0-9-]+)?)\s+--\s+(QX-[A-Z0-9-]+):\s+\S/u;
 
 function isRecord(value: unknown): value is JsonRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -418,21 +416,6 @@ interface RecordedSite {
 	file: string;
 }
 
-function countRecordedDirectives(file: string): Map<string, number> {
-	const counts = new Map<string, number>();
-	const lines = readFileSync(join(root, file), "utf8").split(/\r\n|[\n\r\u2028\u2029]/u);
-	for (const line of lines) {
-		const match = RECORDED_DIRECTIVE_LINE.exec(line);
-		const rule = match?.[1];
-		const id = match?.[2];
-		if (rule !== undefined && id !== undefined) {
-			const key = `${id} ${rule}`;
-			counts.set(key, (counts.get(key) ?? 0) + 1);
-		}
-	}
-	return counts;
-}
-
 function isValidSiteDirectiveRecord(
 	record: unknown,
 ): record is JsonRecord & { rule: string; record: string; summary: string; sites: unknown[] } {
@@ -452,11 +435,9 @@ function isValidSiteDirectiveRecord(
 
 function validateManifestEntries(manifest: JsonRecord): {
 	sites: RecordedSite[];
-	expectedCounts: Map<string, number>;
 	violations: Violation[];
 } {
 	const sites: RecordedSite[] = [];
-	const expectedCounts = new Map<string, number>();
 	const violations: Violation[] = [];
 	for (const [id, record] of Object.entries(manifest)) {
 		if (!EXCEPTION_KEY_PATTERN.test(id)) {
@@ -466,46 +447,29 @@ function validateManifestEntries(manifest: JsonRecord): {
 			violations.push(`malformed exception manifest entry: ${id}`);
 			continue;
 		}
-		let validSites = 0;
 		for (const entry of record.sites) {
 			if (!isRecord(entry) || typeof entry.file !== "string" || entry.file.length === 0) {
 				violations.push(`malformed site entry in ${id}`);
 				continue;
 			}
-			validSites += 1;
 			sites.push({ id, rule: record.rule, file: entry.file });
 		}
-		expectedCounts.set(`${id} ${record.rule}`, validSites);
 	}
-	return { sites, expectedCounts, violations };
+	return { sites, violations };
 }
 
-function exceptionViolations(sourceFiles: string[], manifest: JsonRecord): Violation[] {
-	const { sites, expectedCounts, violations } = validateManifestEntries(manifest);
+function exceptionViolations(
+	sourceFiles: string[],
+	lintedFiles: Set<string>,
+	manifest: JsonRecord,
+): Violation[] {
+	const { sites, violations } = validateManifestEntries(manifest);
 	const sourceSet = new Set(sourceFiles);
-	const siteCountsByFile = new Map<string, Map<string, number>>();
 	for (const site of sites) {
-		if (!sourceSet.has(site.file)) {
-			violations.push(`recorded site ${site.id} (${site.rule}) references missing ${site.file}`);
-			continue;
-		}
-		let fileCounts = siteCountsByFile.get(site.file);
-		if (fileCounts === undefined) {
-			fileCounts = countRecordedDirectives(site.file);
-			siteCountsByFile.set(site.file, fileCounts);
-		}
-		const key = `${site.id} ${site.rule}`;
-		if ((fileCounts.get(key) ?? 0) === 0) {
-			violations.push(`recorded site ${site.id} (${site.rule}) missing in ${site.file}`);
-		}
-	}
-	for (const [key, expected] of expectedCounts) {
-		let actual = 0;
-		for (const fileCounts of siteCountsByFile.values()) {
-			actual += fileCounts.get(key) ?? 0;
-		}
-		if (actual !== expected) {
-			violations.push(`${key} records ${expected} site(s) but source carries ${actual}`);
+		if (!sourceSet.has(site.file) || !lintedFiles.has(site.file)) {
+			violations.push(
+				`recorded site ${site.id} (${site.rule}) references missing or unlinted ${site.file}`,
+			);
 		}
 	}
 	return violations;
@@ -551,6 +515,7 @@ function oxlintCoveredFiles(): Set<string> {
 
 function coverageViolations(
 	sourceFiles: string[],
+	linted: Set<string>,
 	oxlintConfig: JsonRecord,
 	configPath: string,
 ): Violation[] {
@@ -562,7 +527,6 @@ function coverageViolations(
 		violations.push(`${configPath} must not ignore maintained source`);
 	}
 	const compiled = tscCoveredFiles();
-	const linted = oxlintCoveredFiles();
 	for (const file of sourceFiles) {
 		if (!compiled.has(file)) {
 			violations.push(`${file} is outside tsconfig.json coverage`);
@@ -588,6 +552,7 @@ function main(): number {
 	const rules = isRecord(oxlintConfig.rules) ? oxlintConfig.rules : {};
 	const manifest = isRecord(exceptionsManifest.exceptions) ? exceptionsManifest.exceptions : {};
 	const sourceFiles = maintainedSourceFiles();
+	const lintedFiles = oxlintCoveredFiles();
 
 	const lintViolations = [
 		...globalOptionViolations(oxlintConfig),
@@ -600,9 +565,13 @@ function main(): number {
 
 	assert.deepEqual(lintViolations, [], "lint policy fell below baseline floor");
 	assert.deepEqual(formatterViolations(oxfmtConfig), [], "formatter policy drifted");
-	assert.deepEqual(exceptionViolations(sourceFiles, manifest), [], "exception manifest drifted");
 	assert.deepEqual(
-		coverageViolations(sourceFiles, oxlintConfig, path),
+		exceptionViolations(sourceFiles, lintedFiles, manifest),
+		[],
+		"exception manifest drifted",
+	);
+	assert.deepEqual(
+		coverageViolations(sourceFiles, lintedFiles, oxlintConfig, path),
 		[],
 		"maintained source coverage drifted",
 	);

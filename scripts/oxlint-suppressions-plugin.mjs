@@ -8,7 +8,9 @@ const repoRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), "
 const manifestPath = join(repoRoot, "docs", "quality", "exceptions.json");
 
 /**
- * @typedef {{ rule: string; files: Set<string> }} RecordedException
+ * @typedef {{ rule: string; fileCounts: Map<string, number> }} RecordedException
+ * @typedef {{ id: string; rule: string; expectedCount: number }} FileExpectedSite
+ * @typedef {{ byId: Map<string, RecordedException>; byFile: Map<string, FileExpectedSite[]> }} RecordedManifest
  */
 
 /**
@@ -21,24 +23,41 @@ function isRecord(value) {
 
 /**
  * @param {unknown} rawSites
- * @returns {Set<string>}
+ * @returns {Map<string, number>}
  */
-function extractSiteFiles(rawSites) {
-	/** @type {Set<string>} */
-	const files = new Set();
+function extractSiteFileCounts(rawSites) {
+	/** @type {Map<string, number>} */
+	const fileCounts = new Map();
 	if (!Array.isArray(rawSites)) {
-		return files;
+		return fileCounts;
 	}
 	for (const site of rawSites) {
-		if (isRecord(site) && typeof site.file === "string") {
-			files.add(site.file);
+		if (isRecord(site) && typeof site.file === "string" && site.file.length > 0) {
+			fileCounts.set(site.file, (fileCounts.get(site.file) ?? 0) + 1);
 		}
 	}
-	return files;
+	return fileCounts;
 }
 
 /**
- * @returns {Map<string, RecordedException>}
+ * @param {Map<string, RecordedException>} byId
+ * @returns {Map<string, FileExpectedSite[]>}
+ */
+function buildSitesByFile(byId) {
+	/** @type {Map<string, FileExpectedSite[]>} */
+	const byFile = new Map();
+	for (const [id, entry] of byId) {
+		for (const [file, expectedCount] of entry.fileCounts) {
+			const list = byFile.get(file) ?? [];
+			list.push({ id, rule: entry.rule, expectedCount });
+			byFile.set(file, list);
+		}
+	}
+	return byFile;
+}
+
+/**
+ * @returns {RecordedManifest}
  */
 function loadRecordedExceptions() {
 	if (!existsSync(manifestPath)) {
@@ -48,13 +67,13 @@ function loadRecordedExceptions() {
 	const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
 	const exceptions = isRecord(parsed) && isRecord(parsed.exceptions) ? parsed.exceptions : {};
 	/** @type {Map<string, RecordedException>} */
-	const records = new Map();
+	const byId = new Map();
 	for (const [id, entry] of Object.entries(exceptions)) {
 		if (isRecord(entry) && entry.kind === "site-directive" && typeof entry.rule === "string") {
-			records.set(id, { rule: entry.rule, files: extractSiteFiles(entry.sites) });
+			byId.set(id, { rule: entry.rule, fileCounts: extractSiteFileCounts(entry.sites) });
 		}
 	}
-	return records;
+	return { byId, byFile: buildSitesByFile(byId) };
 }
 
 /**
@@ -83,12 +102,11 @@ function isSingleNextLineDirective(type, node, rules) {
 
 /**
  * @param {import("@oxlint/plugins").Context} context
- * @param {Map<string, RecordedException>} recorded
- * @param {string} relFile
- * @param {{ type: string; node: import("@oxlint/plugins").Comment; value: string; justification: string }} directive
+ * @param {{ type: string; node: import("@oxlint/plugins").Comment; value: string }} directive
+ * @returns {string | null}
  */
-function validateDirective(context, recorded, relFile, directive) {
-	const { type, node, value, justification } = directive;
+function extractDirectiveRule(context, directive) {
+	const { type, node, value } = directive;
 	const rules = value
 		.split(",")
 		.map((rule) => rule.trim())
@@ -103,22 +121,80 @@ function validateDirective(context, recorded, relFile, directive) {
 			node,
 			message: "Use a single-line oxlint-disable-next-line directive for one rule.",
 		});
-		return;
+		return null;
 	}
+	return rule;
+}
+
+/**
+ * @param {import("@oxlint/plugins").Context} context
+ * @param {Map<string, RecordedException>} recorded
+ * @param {string} relFile
+ * @param {{ type: string; node: import("@oxlint/plugins").Comment; value: string; justification: string }} directive
+ * @returns {FileExpectedSite | null}
+ */
+function validateDirective(context, recorded, relFile, directive) {
+	const rule = extractDirectiveRule(context, directive);
+	if (rule === null) {
+		return null;
+	}
+	const { node, justification } = directive;
 	const id = EXCEPTION_ID.exec(justification.trim())?.[1];
 	if (id === undefined) {
 		context.report({
 			node,
 			message: "Lint directives must cite a recorded exception (for example, -- QX-001: reason).",
 		});
-		return;
+		return null;
 	}
 	const entry = recorded.get(id);
-	if (entry === undefined || entry.rule !== rule || !entry.files.has(relFile)) {
+	const expectedCount = entry?.fileCounts.get(relFile);
+	if (entry === undefined || entry.rule !== rule || expectedCount === undefined) {
 		context.report({
 			node,
 			message: `Unrecorded or mismatched lint directive ${rule} (${id}) in ${relFile}.`,
 		});
+		return null;
+	}
+	return { id, rule, expectedCount };
+}
+
+/**
+ * @param {import("@oxlint/plugins").Context} context
+ * @param {RecordedManifest} recorded
+ * @param {import("@oxlint/plugins").ESTree.Program} programNode
+ */
+function verifyFileDirectives(context, recorded, programNode) {
+	const { directives, problems } = context.sourceCode.getDisableDirectives();
+	for (const problem of problems) {
+		throw new Error(`${problem.message} (${context.filename})`);
+	}
+	const relFile = relativeRepoPath(context.filename);
+	/** @type {Map<string, number>} */
+	const seenCounts = new Map();
+	for (const directive of directives) {
+		const site = validateDirective(context, recorded.byId, relFile, directive);
+		if (site === null) {
+			continue;
+		}
+		const key = `${site.id}\0${site.rule}`;
+		const count = (seenCounts.get(key) ?? 0) + 1;
+		seenCounts.set(key, count);
+		if (count > site.expectedCount) {
+			context.report({
+				node: directive.node,
+				message: `Extra lint directive beyond recorded sites in docs/quality/exceptions.json (${site.rule} ${site.id} in ${relFile}).`,
+			});
+		}
+	}
+	for (const expected of recorded.byFile.get(relFile) ?? []) {
+		const seen = seenCounts.get(`${expected.id}\0${expected.rule}`) ?? 0;
+		if (seen < expected.expectedCount) {
+			context.report({
+				node: programNode,
+				message: `Recorded exception site missing or stale in this file (${expected.id} ${expected.rule}: expected ${expected.expectedCount}, found ${seen}).`,
+			});
+		}
 	}
 }
 
@@ -130,15 +206,8 @@ const plugin = {
 			create(context) {
 				const recorded = loadRecordedExceptions();
 				return {
-					Program() {
-						const { directives, problems } = context.sourceCode.getDisableDirectives();
-						for (const problem of problems) {
-							throw new Error(`${problem.message} (${context.filename})`);
-						}
-						const relFile = relativeRepoPath(context.filename);
-						for (const directive of directives) {
-							validateDirective(context, recorded, relFile, directive);
-						}
+					Program(programNode) {
+						verifyFileDirectives(context, recorded, programNode);
 					},
 				};
 			},
