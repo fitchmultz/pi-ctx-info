@@ -66,11 +66,24 @@ interface PreparedPrompt {
 	settledPrompt?: string;
 }
 
-function activeTools(pi: ExtensionAPI) {
+const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"];
+
+function excludedToolNames(pi: ExtensionAPI, hiddenTools: readonly string[]): Set<string> {
+	const excluded = new Set(hiddenTools);
+	for (const tool of pi.getAllTools()) {
+		if (tool.exposure === "hidden") {
+			excluded.add(tool.name);
+		}
+	}
+	return excluded;
+}
+
+function activeTools(pi: ExtensionAPI, hiddenTools: readonly string[] = []) {
+	const excluded = excludedToolNames(pi, hiddenTools);
 	const active = new Set(pi.getActiveTools());
 	return pi
 		.getAllTools()
-		.filter((tool) => active.has(tool.name))
+		.filter((tool) => active.has(tool.name) && !excluded.has(tool.name))
 		.map((tool) => ({
 			name: tool.name,
 			description: tool.description,
@@ -119,22 +132,51 @@ function matchesPreparedPrompt(
 	return sameContextBoundary(ctx, prepared);
 }
 
+/**
+ * Match Pi's `buildSystemPromptState` and `buildSystemPromptSections`:
+ * `forceSystemPrompt` replaces all structured sections (suppressing context files and skills),
+ * while `customPrompt` replaces only the default prefix and keeps both.
+ * Skills also require a `read` or `bash` reader in `selectedTools` and `!disableModelInvocation`.
+ */
+function promptContextAndSkills(
+	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+): Pick<BreakdownInput, "contextFiles" | "skills"> {
+	if (options.forceSystemPrompt !== undefined) {
+		return { contextFiles: [], skills: [] };
+	}
+	const selectedTools = options.selectedTools ?? DEFAULT_SELECTED_TOOLS;
+	const hasSkillReader = selectedTools.includes("read") || selectedTools.includes("bash");
+	const skills = hasSkillReader
+		? (options.skills ?? [])
+				.filter((skill) => !skill.disableModelInvocation)
+				.map((skill) => ({
+					name: skill.name,
+					description: skill.description,
+				}))
+		: [];
+	return {
+		contextFiles: options.contextFiles ?? [],
+		skills,
+	};
+}
+
 function breakdownInput(
 	ctx: CtxCommandContext,
 	pi: ExtensionAPI,
 	prepared: PreparedPrompt | undefined,
 ): { input: BreakdownInput; usePrepared: boolean } {
 	const options = ctx.getSystemPromptOptions();
-	const tools = activeTools(pi);
-	const usePrepared = prepared !== undefined && matchesPreparedPrompt(ctx, prepared, tools);
+	const hiddenTools = options.hiddenTools ?? [];
+	const excluded = excludedToolNames(pi, hiddenTools);
+	const tools = activeTools(pi, hiddenTools);
+	const usePrepared =
+		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, activeTools(pi));
+	const { contextFiles, skills } = promptContextAndSkills(options);
 	const input: BreakdownInput = {
 		systemPrompt: usePrepared ? prepared.text : ctx.getSystemPrompt(),
-		contextFiles: options.contextFiles ?? [],
-		skills: (options.skills ?? []).map((skill) => ({
-			name: skill.name,
-			description: skill.description,
-		})),
-		tools: usePrepared ? prepared.tools : tools,
+		contextFiles,
+		skills,
+		tools: usePrepared ? prepared.tools.filter((tool) => !excluded.has(tool.name)) : tools,
 		// Use Pi's model context after edits, summaries, and handoffs.
 		// System checkpoints remain separate from the single prompt/tool accounting above.
 		messages: ctx.sessionManager

@@ -342,3 +342,114 @@ nodeTest("guards /ctx command UI across rpc, print, and headless contexts", asyn
 		errorSpy.mock.restore();
 	}
 });
+
+nodeTest(
+	"excludes hiddenTools and exposure:'hidden' tools in current/prepared snapshots and invalidates promptKey",
+	async () => {
+		const h = await harness();
+		const sourceInfo = {
+			path: "ext:mcp",
+			source: "extension",
+			scope: "user",
+			origin: "top-level",
+		} as const;
+		h.tools.push(
+			{
+				name: "mcp_deferred",
+				description: "d".repeat(400),
+				parameters: {},
+				exposure: "deferred",
+				sourceInfo,
+			},
+			{
+				name: "withdrawn_ui",
+				description: "w".repeat(400),
+				parameters: {},
+				exposure: "hidden",
+				sourceInfo,
+			},
+		);
+		h.setActive(["read", "mcp_deferred", "withdrawn_ui"]);
+		h.promptOptions.hiddenTools = ["mcp_deferred"];
+
+		const idle = await h.show();
+		assert.match(idle, /Tool definitions\s+5\b/);
+		assert.doesNotMatch(idle, /mcp_deferred|withdrawn_ui/);
+
+		h.setPrompt("b".repeat(400) + "g".repeat(800));
+		await h.event("context_with_system");
+		h.setPrompt("b".repeat(400));
+		await h.event("agent_settled");
+		const prepared = await h.show();
+		assert.match(prepared, /last prepared request prompt/);
+		assert.match(prepared, /Tool definitions\s+5\b/);
+		assert.doesNotMatch(prepared, /mcp_deferred|withdrawn_ui/);
+
+		// Unhiding mcp_deferred reveals it in the live filter while preserving the prepared prompt text.
+		h.promptOptions.hiddenTools = [];
+		const unhidden = await h.show();
+		assert.match(unhidden, /last prepared request prompt/);
+		assert.match(unhidden, /mcp_deferred/);
+		assert.doesNotMatch(unhidden, /withdrawn_ui/);
+	},
+);
+
+nodeTest(
+	"filters manual-only skills and matches Pi's forceSystemPrompt, customPrompt, and reader rules",
+	async () => {
+		const h = await harness();
+		const sourceInfo = {
+			path: "/repo/.pi/skills",
+			source: "local",
+			scope: "project",
+			origin: "top-level",
+		} as const;
+		h.promptOptions.contextFiles = [{ path: "/repo/AGENTS.md", content: "c".repeat(400) }];
+		h.promptOptions.skills = [
+			{
+				name: "auto-skill",
+				description: "a".repeat(120),
+				filePath: "/repo/.pi/skills/auto-skill/SKILL.md",
+				baseDir: "/repo/.pi/skills/auto-skill",
+				sourceInfo,
+				disableModelInvocation: false,
+			},
+			{
+				name: "manual-skill",
+				description: "m".repeat(400),
+				filePath: "/repo/.pi/skills/manual-skill/SKILL.md",
+				baseDir: "/repo/.pi/skills/manual-skill",
+				sourceInfo,
+				disableModelInvocation: true,
+			},
+		];
+
+		const baseline = await h.show();
+		assert.match(baseline, /context files ×1\s+100\b/);
+		assert.match(baseline, /skills ×1\s+33\b/);
+
+		// customPrompt replaces only the default prefix; context files and invocable skills stay.
+		h.promptOptions.customPrompt = "Custom system preamble";
+		const withCustom = await h.show();
+		assert.match(withCustom, /context files ×1\s+100\b/);
+		assert.match(withCustom, /skills ×1\s+33\b/);
+
+		// A hidden reader in selectedTools still keeps skills ("indirect" reader in Pi).
+		h.promptOptions.selectedTools = ["read"];
+		h.promptOptions.hiddenTools = ["read"];
+		assert.match(await h.show(), /skills ×1\s+33\b/);
+
+		// Without read or bash in selectedTools, Pi omits the <skills> section.
+		h.promptOptions.selectedTools = ["grep"];
+		h.promptOptions.hiddenTools = [];
+		const withoutReader = await h.show();
+		assert.match(withoutReader, /context files ×1\s+100\b/);
+		assert.doesNotMatch(withoutReader, /skills ×/);
+
+		// forceSystemPrompt replaces the entire prompt state, omitting context files and skills.
+		h.promptOptions.selectedTools = ["read", "bash"];
+		h.promptOptions.forceSystemPrompt = "Opaque forced system prompt";
+		const forced = await h.show();
+		assert.doesNotMatch(forced, /context files ×|skills ×/);
+	},
+);
