@@ -395,7 +395,101 @@ nodeTest(
 );
 
 nodeTest(
-	"filters manual-only skills and matches Pi's forceSystemPrompt, customPrompt, and reader rules",
+	"sizes fallback skills via formatSkillsForPrompt before the first request or when sections are absent",
+	async () => {
+		const h = await harness();
+		const sourceInfo = {
+			path: "/repo/.pi/skills",
+			source: "local",
+			scope: "project",
+			origin: "top-level",
+		} as const;
+		const autoSkill = {
+			name: "auto-skill",
+			description: "a".repeat(120),
+			filePath: `/repo/${"p".repeat(200)}/auto-skill/SKILL.md`,
+			baseDir: `/repo/${"p".repeat(200)}/auto-skill`,
+			sourceInfo,
+			disableModelInvocation: false,
+		};
+		const manualSkill = {
+			name: "manual-skill",
+			description: "m".repeat(1200),
+			filePath: "/repo/.pi/skills/manual-skill/SKILL.md",
+			baseDir: "/repo/.pi/skills/manual-skill",
+			sourceInfo,
+			disableModelInvocation: true,
+		};
+		h.promptOptions.contextFiles = [{ path: "/repo/AGENTS.md", content: "c".repeat(400) }];
+		const configuredSkills = [autoSkill, manualSkill];
+		h.promptOptions.skills = configuredSkills;
+		const expectedTokensFor = (reader: "read" | "bash" | "indirect") => {
+			const prompt = host.formatSkillsForPrompt(configuredSkills, reader).trim();
+			return Math.ceil(`<skills>\n${prompt}\n</skills>`.length / 4);
+		};
+		const expectedSkillTokens = expectedTokensFor("read");
+		assert.ok(expectedSkillTokens > 80);
+
+		const baseline = await h.show();
+		assert.match(baseline, /context files ×1\s+100\b/);
+		assert.match(baseline, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
+		const expanded = await h.show(["e"]);
+		assert.match(expanded, /repo\/AGENTS\.md/);
+		assert.match(expanded, /auto-skill/);
+		assert.doesNotMatch(expanded, /manual-skill/);
+
+		// customPrompt replaces only the default prefix; context files and invocable skills stay.
+		h.promptOptions.customPrompt = "Custom system preamble";
+		const withCustom = await h.show();
+		assert.match(withCustom, /context files ×1\s+100\b/);
+		assert.match(withCustom, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
+
+		// A prepared system message without structured sections also uses the formatSkillsForPrompt fallback.
+		h.setPrompt("b".repeat(800));
+		await h.event("context_with_system");
+		h.setPrompt("b".repeat(400));
+		await h.event("agent_settled");
+		const unstructuredPrepared = await h.show();
+		assert.match(unstructuredPrepared, /last prepared request prompt/);
+		assert.match(unstructuredPrepared, /context files ×1\s+100\b/);
+		assert.match(unstructuredPrepared, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
+
+		// Bash-only declared reader uses the bash skill-loading hint.
+		await h.event("session_start");
+		h.promptOptions.selectedTools = ["bash"];
+		h.promptOptions.hiddenTools = [];
+		assert.match(await h.show(), new RegExp(`skills ×1\\s+${expectedTokensFor("bash")}\\b`));
+
+		// A hidden reader in selectedTools still keeps skills ("indirect" reader in Pi).
+		h.promptOptions.selectedTools = ["read"];
+		h.promptOptions.hiddenTools = ["read"];
+		assert.match(await h.show(), new RegExp(`skills ×1\\s+${expectedTokensFor("indirect")}\\b`));
+
+		// Without read or bash in selectedTools, Pi omits the <skills> section completely.
+		h.promptOptions.selectedTools = ["grep"];
+		h.promptOptions.hiddenTools = [];
+		const withoutReader = await h.show();
+		assert.match(withoutReader, /context files ×1\s+100\b/);
+		assert.doesNotMatch(withoutReader, /skills/);
+		assert.doesNotMatch(await h.show(["e"]), /auto-skill|manual-skill/);
+
+		// Manual-only skills produce an empty formatSkillsForPrompt result and omit the skills row.
+		h.promptOptions.selectedTools = ["read", "bash"];
+		h.promptOptions.hiddenTools = [];
+		await h.event("session_start");
+		h.promptOptions.skills = [manualSkill];
+		assert.doesNotMatch(await h.show(), /skills/);
+
+		// forceSystemPrompt replaces the entire prompt state, omitting context files and skills.
+		h.promptOptions.skills = [autoSkill, manualSkill];
+		h.promptOptions.forceSystemPrompt = "Opaque forced system prompt";
+		const forced = await h.show();
+		assert.doesNotMatch(forced, /context files|skills/);
+	},
+);
+
+nodeTest(
+	"sizes project_context and skills from getCurrentSystemMessage(messages)?.sections and replays section patches",
 	async () => {
 		const h = await harness();
 		const sourceInfo = {
@@ -423,33 +517,61 @@ nodeTest(
 				disableModelInvocation: true,
 			},
 		];
+		const initialSections = {
+			preamble: "You are Pi.",
+			project_context: `<project_context>\n${"p".repeat(763)}\n</project_context>`,
+			skills: `<skills>\n${"s".repeat(581)}\n</skills>`,
+			cwd: "<cwd>\n/repo\n</cwd>",
+		};
+		assert.equal(initialSections.project_context.length, 800);
+		assert.equal(initialSections.skills.length, 600);
 
-		const baseline = await h.show();
-		assert.match(baseline, /context files ×1\s+100\b/);
-		assert.match(baseline, /skills ×1\s+33\b/);
+		await h.event("context_with_system", [
+			{
+				role: "system",
+				content: "",
+				sections: initialSections,
+				toolsAdded: h.tools,
+				timestamp: 0,
+			},
+		]);
+		await h.event("agent_settled");
 
-		// customPrompt replaces only the default prefix; context files and invocable skills stay.
-		h.promptOptions.customPrompt = "Custom system preamble";
-		const withCustom = await h.show();
-		assert.match(withCustom, /context files ×1\s+100\b/);
-		assert.match(withCustom, /skills ×1\s+33\b/);
+		const prepared = await h.show();
+		assert.match(prepared, /last prepared request prompt/);
+		assert.match(prepared, /context files ×1\s+200\b/);
+		assert.match(prepared, /skills ×1\s+150\b/);
+		const expanded = await h.show(["e"]);
+		assert.match(expanded, /repo\/AGENTS\.md/);
+		assert.match(expanded, /auto-skill/);
+		assert.doesNotMatch(expanded, /manual-skill/);
 
-		// A hidden reader in selectedTools still keeps skills ("indirect" reader in Pi).
-		h.promptOptions.selectedTools = ["read"];
-		h.promptOptions.hiddenTools = ["read"];
-		assert.match(await h.show(), /skills ×1\s+33\b/);
+		// Later system messages can patch project_context and remove skills via null.
+		const updatedProjectContext = `<project_context>\n${"u".repeat(1163)}\n</project_context>`;
+		assert.equal(updatedProjectContext.length, 1200);
+		await h.event("context_with_system", [
+			{
+				role: "system",
+				content: "",
+				sections: initialSections,
+				toolsAdded: h.tools,
+				timestamp: 0,
+			},
+			{
+				role: "system",
+				content: "",
+				sections: {
+					project_context: updatedProjectContext,
+					skills: null,
+				},
+				timestamp: 1,
+			},
+		]);
+		await h.event("agent_settled");
 
-		// Without read or bash in selectedTools, Pi omits the <skills> section.
-		h.promptOptions.selectedTools = ["grep"];
-		h.promptOptions.hiddenTools = [];
-		const withoutReader = await h.show();
-		assert.match(withoutReader, /context files ×1\s+100\b/);
-		assert.doesNotMatch(withoutReader, /skills ×/);
-
-		// forceSystemPrompt replaces the entire prompt state, omitting context files and skills.
-		h.promptOptions.selectedTools = ["read", "bash"];
-		h.promptOptions.forceSystemPrompt = "Opaque forced system prompt";
-		const forced = await h.show();
-		assert.doesNotMatch(forced, /context files ×|skills ×/);
+		const patched = await h.show();
+		assert.match(patched, /context files ×1\s+300\b/);
+		assert.doesNotMatch(patched, /skills/);
+		assert.doesNotMatch(await h.show(["e"]), /auto-skill|manual-skill/);
 	},
 );

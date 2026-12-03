@@ -115,6 +115,7 @@ export function toolFixtures(): ToolInfo[] {
 function captureOverlay(
 	factory: Parameters<CtxCommandContext["ui"]["custom"]>[0],
 	sink: (text: string) => void,
+	inputs: readonly string[] = [],
 ): Promise<null> {
 	const component = factory(
 		{
@@ -129,6 +130,9 @@ function captureOverlay(
 			/* overlay dismissal is not exercised here */
 		},
 	);
+	for (const input of inputs) {
+		component.handleInput?.(input);
+	}
 	sink(component.render(150).join("\n"));
 	return Promise.resolve(null);
 }
@@ -142,7 +146,7 @@ export interface SnapshotHarness {
 	setActive: (names: string[]) => void;
 	event: (name: string, messages?: ContextWithSystemEvent["messages"]) => Promise<void>;
 	run: () => Promise<void>;
-	show: () => Promise<string>;
+	show: (inputs?: readonly string[]) => Promise<string>;
 }
 
 export async function createSnapshotHarness(
@@ -163,6 +167,7 @@ export async function createSnapshotHarness(
 	runtime.getActiveTools = () => active;
 	runtime.getAllTools = () => tools;
 	let output: string | undefined;
+	let pendingInputs: readonly string[] = [];
 	const ctx: CtxCommandContext = {
 		mode: "tui",
 		hasUI: true,
@@ -173,9 +178,13 @@ export async function createSnapshotHarness(
 		getContextUsage: () => ({ tokens: 1234, contextWindow: 128000, percent: 0.964 }),
 		ui: {
 			custom: (factory) =>
-				captureOverlay(factory, (text) => {
-					output = text;
-				}),
+				captureOverlay(
+					factory,
+					(text) => {
+						output = text;
+					},
+					pendingInputs,
+				),
 			notify(message) {
 				throw new Error(`unexpected notify: ${message}`);
 			},
@@ -215,8 +224,13 @@ export async function createSnapshotHarness(
 		async run() {
 			await handler("", ctx);
 		},
-		async show() {
-			await handler("", ctx);
+		async show(inputs = []) {
+			pendingInputs = inputs;
+			try {
+				await handler("", ctx);
+			} finally {
+				pendingInputs = [];
+			}
 			assert.ok(output !== undefined, "/ctx must render its overlay");
 			return output;
 		},

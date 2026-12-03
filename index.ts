@@ -1,11 +1,17 @@
 import {
 	estimateTokens,
+	formatSkillsForPrompt,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
 	type ExtensionUIContext,
+	type Skill,
 } from "@earendil-works/pi-coding-agent";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import {
+	getCurrentSystemMessage,
+	getSystemMessageText,
+	type SystemMessage,
+} from "@earendil-works/pi-ai";
 import { type BreakdownInput, buildBreakdown, sanitizeLabel } from "./breakdown.ts";
 import {
 	CtxOverlay,
@@ -61,12 +67,19 @@ type CtxSessionContext = Omit<
 interface PreparedPrompt {
 	key: string;
 	text: string;
+	sections: SystemMessage["sections"];
 	tools: ReturnType<typeof activeTools>;
 	leaf: string | null;
 	settledPrompt?: string;
 }
 
-const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"];
+type SystemSectionsInput = Pick<
+	BreakdownInput,
+	"contextFiles" | "skills" | "projectContextSection" | "skillsSection"
+>;
+
+const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
+const SKILL_READERS = ["read", "bash"] as const;
 
 function excludedToolNames(pi: ExtensionAPI, hiddenTools: readonly string[]): Set<string> {
 	const excluded = new Set(hiddenTools);
@@ -132,31 +145,57 @@ function matchesPreparedPrompt(
 	return sameContextBoundary(ctx, prepared);
 }
 
-/**
- * Match Pi's `buildSystemPromptState` and `buildSystemPromptSections`:
- * `forceSystemPrompt` replaces all structured sections (suppressing context files and skills),
- * while `customPrompt` replaces only the default prefix and keeps both.
- * Skills also require a `read` or `bash` reader in `selectedTools` and `!disableModelInvocation`.
- */
-function promptContextAndSkills(
+function invocableSkills(skills: readonly Skill[]): BreakdownInput["skills"] {
+	return skills
+		.filter((skill) => formatSkillsForPrompt([skill]).length > 0)
+		.map((skill) => ({
+			name: skill.name,
+			description: skill.description,
+		}));
+}
+
+function preparedSectionsInput(
 	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
-): Pick<BreakdownInput, "contextFiles" | "skills"> {
+	sections: NonNullable<SystemMessage["sections"]>,
+): SystemSectionsInput {
+	const projectContextSection = sections.project_context ?? "";
+	const skillsSection = sections.skills ?? "";
+	return {
+		contextFiles: projectContextSection.length > 0 ? (options.contextFiles ?? []) : [],
+		skills: skillsSection.length > 0 ? invocableSkills(options.skills ?? []) : [],
+		projectContextSection,
+		skillsSection,
+	};
+}
+
+function resolveSkillFileReadTool(
+	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+): "read" | "bash" | "indirect" | undefined {
+	const selectedTools = new Set(options.selectedTools ?? DEFAULT_SELECTED_TOOLS);
+	const hiddenTools = new Set(options.hiddenTools ?? []);
+	return (
+		SKILL_READERS.find((tool) => selectedTools.has(tool) && !hiddenTools.has(tool)) ??
+		(SKILL_READERS.some((tool) => selectedTools.has(tool)) ? "indirect" : undefined)
+	);
+}
+
+function fallbackSectionsInput(
+	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+): SystemSectionsInput {
 	if (options.forceSystemPrompt !== undefined) {
-		return { contextFiles: [], skills: [] };
+		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
 	}
-	const selectedTools = options.selectedTools ?? DEFAULT_SELECTED_TOOLS;
-	const hasSkillReader = selectedTools.includes("read") || selectedTools.includes("bash");
-	const skills = hasSkillReader
-		? (options.skills ?? [])
-				.filter((skill) => !skill.disableModelInvocation)
-				.map((skill) => ({
-					name: skill.name,
-					description: skill.description,
-				}))
-		: [];
+	const skills = options.skills ?? [];
+	const skillFileReadTool = resolveSkillFileReadTool(options);
+	const skillsPrompt =
+		skillFileReadTool !== undefined && skills.length > 0
+			? formatSkillsForPrompt(skills, skillFileReadTool).trim()
+			: "";
+	const skillsSection = skillsPrompt.length > 0 ? `<skills>\n${skillsPrompt}\n</skills>` : "";
 	return {
 		contextFiles: options.contextFiles ?? [],
-		skills,
+		skills: skillsSection.length > 0 ? invocableSkills(skills) : [],
+		skillsSection,
 	};
 }
 
@@ -171,11 +210,13 @@ function breakdownInput(
 	const tools = activeTools(pi, hiddenTools);
 	const usePrepared =
 		prepared !== undefined && matchesPreparedPrompt(ctx, prepared, activeTools(pi));
-	const { contextFiles, skills } = promptContextAndSkills(options);
+	const systemSections =
+		usePrepared && prepared.sections !== undefined
+			? preparedSectionsInput(options, prepared.sections)
+			: fallbackSectionsInput(options);
 	const input: BreakdownInput = {
 		systemPrompt: usePrepared ? prepared.text : ctx.getSystemPrompt(),
-		contextFiles,
-		skills,
+		...systemSections,
 		tools: usePrepared ? prepared.tools.filter((tool) => !excluded.has(tool.name)) : tools,
 		// Use Pi's model context after edits, summaries, and handoffs.
 		// System checkpoints remain separate from the single prompt/tool accounting above.
@@ -209,10 +250,12 @@ export default function register(pi: ExtensionAPI): void {
 	// Run-only prompt additions disappear from getSystemPrompt() after settlement.
 	// Keep only the observed prompt in memory; never write sensitive guidance to the session.
 	pi.on("context_with_system", (event, ctx) => {
+		const systemMessage = getCurrentSystemMessage(event.messages);
 		prepared = {
 			key: promptKey(ctx, activeTools(pi)),
-			text: getCurrentSystemPrompt(event.messages),
-			tools: getCurrentTools(event.messages),
+			text: systemMessage !== undefined ? getSystemMessageText(systemMessage) : "",
+			sections: systemMessage?.sections,
+			tools: systemMessage?.toolsAdded ?? [],
 			leaf: ctx.sessionManager.getLeafId(),
 		};
 	});
