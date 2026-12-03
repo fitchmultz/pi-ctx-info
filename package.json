@@ -28,9 +28,9 @@
 		"test": "node --test *.test.ts"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-ai": "1.7.0",
-		"@earendil-works/pi-coding-agent": "1.7.0",
-		"@earendil-works/pi-tui": "1.7.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-coding-agent": "1.8.0",
+		"@earendil-works/pi-tui": "1.8.0",
 		"@oxlint/plugins": "1.96.0",
 		"@types/node": "24.19.0",
 		"jsonc-parser": "3.3.1",
@@ -40,9 +40,9 @@
 		"typescript": "7.0.2"
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-ai": "*",
-		"@earendil-works/pi-coding-agent": "*",
-		"@earendil-works/pi-tui": "*"
+		"@earendil-works/pi-ai": ">=1.8.0",
+		"@earendil-works/pi-coding-agent": ">=1.8.0",
+		"@earendil-works/pi-tui": ">=1.8.0"
 	},
 	"peerDependenciesMeta": {
 		"@earendil-works/pi-ai": {
