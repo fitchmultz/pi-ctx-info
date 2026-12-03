@@ -95,6 +95,28 @@ nodeDescribe("buildBreakdown", () => {
 		);
 		const tools = categoryByKey(result, "tools");
 		assert.equal(tools.subs[0]?.label, "big");
+
+		const sectioned = buildBreakdown({
+			...base,
+			projectContextSection: "p".repeat(1200),
+			skillsSection: "s".repeat(240),
+			messages: [],
+		});
+		assert.deepEqual(categoryByKey(sectioned, "system").subs, [
+			{ label: "context files ×1", tokens: 300 },
+			{ label: "skills ×1", tokens: 60 },
+		]);
+
+		const omittedSkills = buildBreakdown({
+			...base,
+			contextFiles: [],
+			projectContextSection: "p".repeat(80),
+			skillsSection: "",
+			messages: [],
+		});
+		assert.deepEqual(categoryByKey(omittedSkills, "system").subs, [
+			{ label: "project context", tokens: 20 },
+		]);
 	});
 
 	nodeIt("expandedSubs carry every context file, skill, and tool", () => {

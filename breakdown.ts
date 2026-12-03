@@ -48,6 +48,10 @@ export interface BreakdownInput {
 	systemPrompt: string;
 	contextFiles: ContextFileLike[];
 	skills: SkillLike[];
+	/** Exact rendered project-context section text when known. */
+	projectContextSection?: string;
+	/** Exact rendered skills section or formatted prompt text when known. */
+	skillsSection?: string;
 	/** Active tools only — inactive tool schemas are not sent. */
 	tools: ToolLike[];
 	/** Messages from Pi's native context-entry projection. */
@@ -110,6 +114,25 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 type AddTokens = (key: string, tokens: number) => void;
 
+function sectionSubRow(
+	rows: readonly SubRow[],
+	sectionText: string | undefined,
+	countedPrefix: string,
+	bareLabel: string,
+): SubRow | undefined {
+	const tokens =
+		sectionText !== undefined
+			? tokensOf(sectionText)
+			: rows.reduce((sum, row) => sum + row.tokens, 0);
+	if (tokens === 0 && (sectionText !== undefined || rows.length === 0)) {
+		return undefined;
+	}
+	return {
+		label: rows.length > 0 ? `${countedPrefix} ×${rows.length}` : bareLabel,
+		tokens,
+	};
+}
+
 /** Compact and full sub-rows for the system-prompt category (context files and skills). */
 function buildSystemRows(input: BreakdownInput): { subs: SubRow[]; expandedSubs: SubRow[] } {
 	const fileRows = input.contextFiles
@@ -124,19 +147,10 @@ function buildSystemRows(input: BreakdownInput): { subs: SubRow[]; expandedSubs:
 			tokens: tokensOf(s.name + (s.description ?? "")),
 		}))
 		.sort((a, b) => b.tokens - a.tokens);
-	const subs: SubRow[] = [];
-	if (fileRows.length > 0) {
-		subs.push({
-			label: `context files ×${fileRows.length}`,
-			tokens: fileRows.reduce((a, b) => a + b.tokens, 0),
-		});
-	}
-	if (skillRows.length > 0) {
-		subs.push({
-			label: `skills ×${skillRows.length}`,
-			tokens: skillRows.reduce((a, b) => a + b.tokens, 0),
-		});
-	}
+	const subs = [
+		sectionSubRow(fileRows, input.projectContextSection, "context files", "project context"),
+		sectionSubRow(skillRows, input.skillsSection, "skills", "skills"),
+	].filter((row): row is SubRow => row !== undefined);
 	return { subs, expandedSubs: [...fileRows, ...skillRows] };
 }
 
