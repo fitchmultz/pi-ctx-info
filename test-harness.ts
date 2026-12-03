@@ -205,9 +205,11 @@ export async function createSnapshotHarness(
 				},
 			],
 		) {
+			// Base ExtensionContext on event handlers has no getSystemPromptOptions().
+			const { getSystemPromptOptions: _commandOnly, ...eventCtx } = ctx;
 			// Registered event handlers are stored as wrappers accepting any arguments.
 			for (const registered of extension.handlers.get(name) ?? []) {
-				await registered({ messages }, ctx);
+				await registered({ messages }, eventCtx);
 			}
 		},
 		async run() {
