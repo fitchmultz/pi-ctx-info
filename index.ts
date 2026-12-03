@@ -78,6 +78,9 @@ type SystemSectionsInput = Pick<
 	"contextFiles" | "skills" | "projectContextSection" | "skillsSection"
 >;
 
+const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
+const SKILL_READERS = ["read", "bash"] as const;
+
 function excludedToolNames(pi: ExtensionAPI, hiddenTools: readonly string[]): Set<string> {
 	const excluded = new Set(hiddenTools);
 	for (const tool of pi.getAllTools()) {
@@ -165,6 +168,17 @@ function preparedSectionsInput(
 	};
 }
 
+function resolveSkillFileReadTool(
+	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+): "read" | "bash" | "indirect" | undefined {
+	const selectedTools = new Set(options.selectedTools ?? DEFAULT_SELECTED_TOOLS);
+	const hiddenTools = new Set(options.hiddenTools ?? []);
+	return (
+		SKILL_READERS.find((tool) => selectedTools.has(tool) && !hiddenTools.has(tool)) ??
+		(SKILL_READERS.some((tool) => selectedTools.has(tool)) ? "indirect" : undefined)
+	);
+}
+
 function fallbackSectionsInput(
 	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
 ): SystemSectionsInput {
@@ -172,7 +186,12 @@ function fallbackSectionsInput(
 		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
 	}
 	const skills = options.skills ?? [];
-	const skillsSection = formatSkillsForPrompt(skills).trim();
+	const skillFileReadTool = resolveSkillFileReadTool(options);
+	const skillsPrompt =
+		skillFileReadTool !== undefined && skills.length > 0
+			? formatSkillsForPrompt(skills, skillFileReadTool).trim()
+			: "";
+	const skillsSection = skillsPrompt.length > 0 ? `<skills>\n${skillsPrompt}\n</skills>` : "";
 	return {
 		contextFiles: options.contextFiles ?? [],
 		skills: skillsSection.length > 0 ? invocableSkills(skills) : [],

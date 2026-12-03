@@ -421,10 +421,13 @@ nodeTest(
 			disableModelInvocation: true,
 		};
 		h.promptOptions.contextFiles = [{ path: "/repo/AGENTS.md", content: "c".repeat(400) }];
-		h.promptOptions.skills = [autoSkill, manualSkill];
-		const expectedSkillTokens = Math.ceil(
-			host.formatSkillsForPrompt(h.promptOptions.skills).trim().length / 4,
-		);
+		const configuredSkills = [autoSkill, manualSkill];
+		h.promptOptions.skills = configuredSkills;
+		const expectedTokensFor = (reader: "read" | "bash" | "indirect") => {
+			const prompt = host.formatSkillsForPrompt(configuredSkills, reader).trim();
+			return Math.ceil(`<skills>\n${prompt}\n</skills>`.length / 4);
+		};
+		const expectedSkillTokens = expectedTokensFor("read");
 		assert.ok(expectedSkillTokens > 80);
 
 		const baseline = await h.show();
@@ -451,7 +454,28 @@ nodeTest(
 		assert.match(unstructuredPrepared, /context files ×1\s+100\b/);
 		assert.match(unstructuredPrepared, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
 
+		// Bash-only declared reader uses the bash skill-loading hint.
+		await h.event("session_start");
+		h.promptOptions.selectedTools = ["bash"];
+		h.promptOptions.hiddenTools = [];
+		assert.match(await h.show(), new RegExp(`skills ×1\\s+${expectedTokensFor("bash")}\\b`));
+
+		// A hidden reader in selectedTools still keeps skills ("indirect" reader in Pi).
+		h.promptOptions.selectedTools = ["read"];
+		h.promptOptions.hiddenTools = ["read"];
+		assert.match(await h.show(), new RegExp(`skills ×1\\s+${expectedTokensFor("indirect")}\\b`));
+
+		// Without read or bash in selectedTools, Pi omits the <skills> section completely.
+		h.promptOptions.selectedTools = ["grep"];
+		h.promptOptions.hiddenTools = [];
+		const withoutReader = await h.show();
+		assert.match(withoutReader, /context files ×1\s+100\b/);
+		assert.doesNotMatch(withoutReader, /skills/);
+		assert.doesNotMatch(await h.show(["e"]), /auto-skill|manual-skill/);
+
 		// Manual-only skills produce an empty formatSkillsForPrompt result and omit the skills row.
+		h.promptOptions.selectedTools = ["read", "bash"];
+		h.promptOptions.hiddenTools = [];
 		await h.event("session_start");
 		h.promptOptions.skills = [manualSkill];
 		assert.doesNotMatch(await h.show(), /skills/);
