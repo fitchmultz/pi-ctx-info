@@ -1,12 +1,4 @@
-import {
-	estimateTokens,
-	formatSkillsForPrompt,
-	type ExtensionAPI,
-	type ExtensionCommandContext,
-	type ExtensionContext,
-	type ExtensionUIContext,
-	type Skill,
-} from "@earendil-works/pi-coding-agent";
+import * as codingAgent from "@earendil-works/pi-coding-agent";
 import {
 	getCurrentSystemMessage,
 	getSystemMessageText,
@@ -24,7 +16,16 @@ import {
 
 export type { OverlayCustomFactory, OverlayKeybindings, OverlayTheme, OverlayTui };
 
+type ExtensionAPI = codingAgent.ExtensionAPI;
+type ExtensionCommandContext = codingAgent.ExtensionCommandContext;
+type ExtensionContext = codingAgent.ExtensionContext;
+type ExtensionUIContext = codingAgent.ExtensionUIContext;
+type Skill = codingAgent.Skill;
 type OverlayShowOptions = Parameters<ExtensionUIContext["custom"]>[1];
+type SystemPromptOptions = ReturnType<CtxCommandContext["getSystemPromptOptions"]>;
+type SystemPromptSectionsBuilder = (input: SystemPromptOptions) => Record<string, string>;
+
+const { estimateTokens, formatSkillsForPrompt } = codingAgent;
 
 /** Model fields the overlay reads; Pi passes its full Model, which is assignable to this. */
 export type CtxModel = Pick<
@@ -80,6 +81,31 @@ type SystemSectionsInput = Pick<
 
 const DEFAULT_SELECTED_TOOLS = ["read", "bash", "edit", "write"] as const;
 const SKILL_READERS = ["read", "bash"] as const;
+
+function isSectionsRecord(value: unknown): value is Record<string, string> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	return Object.values(value).every((entry) => typeof entry === "string");
+}
+
+function resolveHostSectionsBuilder(module: unknown): SystemPromptSectionsBuilder | undefined {
+	if (
+		typeof module !== "object" ||
+		module === null ||
+		!("buildSystemPromptSections" in module) ||
+		typeof module.buildSystemPromptSections !== "function"
+	) {
+		return undefined;
+	}
+	const fn = module.buildSystemPromptSections;
+	return (input) => {
+		const built: unknown = Reflect.apply(fn, module, [input]);
+		return isSectionsRecord(built) ? built : {};
+	};
+}
+
+const hostBuildSystemPromptSections = resolveHostSectionsBuilder(codingAgent);
 
 function excludedToolNames(pi: ExtensionAPI, hiddenTools: readonly string[]): Set<string> {
 	const excluded = new Set(hiddenTools);
@@ -155,7 +181,7 @@ function invocableSkills(skills: readonly Skill[]): BreakdownInput["skills"] {
 }
 
 function preparedSectionsInput(
-	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+	options: SystemPromptOptions,
 	sections: NonNullable<SystemMessage["sections"]>,
 ): SystemSectionsInput {
 	const projectContextSection = sections.project_context ?? "";
@@ -169,7 +195,7 @@ function preparedSectionsInput(
 }
 
 function resolveSkillFileReadTool(
-	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
+	options: SystemPromptOptions,
 ): "read" | "bash" | "indirect" | undefined {
 	const selectedTools = new Set(options.selectedTools ?? DEFAULT_SELECTED_TOOLS);
 	const hiddenTools = new Set(options.hiddenTools ?? []);
@@ -179,24 +205,55 @@ function resolveSkillFileReadTool(
 	);
 }
 
-function fallbackSectionsInput(
-	options: ReturnType<CtxCommandContext["getSystemPromptOptions"]>,
-): SystemSectionsInput {
-	if (options.forceSystemPrompt !== undefined) {
-		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
+function renderProjectContextBody(
+	contextFiles: NonNullable<SystemPromptOptions["contextFiles"]>,
+): string {
+	if (contextFiles.length === 0) {
+		return "";
 	}
+	return [
+		"Project-specific instructions and guidelines:",
+		...contextFiles.map(
+			({ path, content }) =>
+				`<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+		),
+	].join("\n\n");
+}
+
+function wrapSection(tag: string, body: string): string {
+	return body.length > 0 ? `<${tag}>\n${body}\n</${tag}>` : "";
+}
+
+function fallbackSectionsOnLegacyHost(options: SystemPromptOptions): SystemSectionsInput {
 	const skills = options.skills ?? [];
 	const skillFileReadTool = resolveSkillFileReadTool(options);
-	const skillsPrompt =
+	const builtSkills =
 		skillFileReadTool !== undefined && skills.length > 0
 			? formatSkillsForPrompt(skills, skillFileReadTool).trim()
 			: "";
-	const skillsSection = skillsPrompt.length > 0 ? `<skills>\n${skillsPrompt}\n</skills>` : "";
-	return {
-		contextFiles: options.contextFiles ?? [],
-		skills: skillsSection.length > 0 ? invocableSkills(skills) : [],
-		skillsSection,
-	};
+	const customSections = options.sections ?? {};
+	const projectContextBody =
+		customSections.project_context !== undefined && customSections.project_context.length > 0
+			? customSections.project_context
+			: renderProjectContextBody(options.contextFiles ?? []);
+	const skillsBody =
+		customSections.skills !== undefined && customSections.skills.length > 0
+			? customSections.skills
+			: builtSkills;
+	return preparedSectionsInput(options, {
+		project_context: wrapSection("project_context", projectContextBody),
+		skills: wrapSection("skills", skillsBody),
+	});
+}
+
+function fallbackSectionsInput(options: SystemPromptOptions): SystemSectionsInput {
+	if (options.forceSystemPrompt !== undefined) {
+		return { contextFiles: [], skills: [], projectContextSection: "", skillsSection: "" };
+	}
+	if (hostBuildSystemPromptSections !== undefined) {
+		return preparedSectionsInput(options, hostBuildSystemPromptSections(options));
+	}
+	return fallbackSectionsOnLegacyHost(options);
 }
 
 function breakdownInput(
