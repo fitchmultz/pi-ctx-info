@@ -1,7 +1,6 @@
 {
-	"name": "pi-ctx-info",
+	"name": "@fitchmultz/pi-ctx-info",
 	"version": "0.3.0",
-	"private": true,
 	"description": "Pi extension: /ctx command showing a visual breakdown of what occupies the session context",
 	"keywords": [
 		"context",
@@ -14,7 +13,18 @@
 		"type": "git",
 		"url": "git+https://github.com/fitchmultz/pi-ctx-info.git"
 	},
+	"files": [
+		"index.ts",
+		"breakdown.ts",
+		"overlay.ts",
+		"README.md",
+		"CHANGELOG.md",
+		"LICENSE"
+	],
 	"type": "module",
+	"publishConfig": {
+		"access": "public"
+	},
 	"scripts": {
 		"check": "tsc",
 		"check:lock": "node -e \"process.exit(/workos|socket-firewall/i.test(require('fs').readFileSync('package-lock.json','utf8')) ? 1 : 0)\"",
