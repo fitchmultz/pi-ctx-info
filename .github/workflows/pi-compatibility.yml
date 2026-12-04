@@ -1,9 +1,9 @@
 name: Pi compatibility
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -25,8 +25,10 @@ concurrency:
 
 jobs:
   compatibility:
-    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@cad44b229af2d6fae39b516548de9eaf8ae91e07 # main
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): ')
+    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:
-      automation-ref: cad44b229af2d6fae39b516548de9eaf8ae91e07 # main
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
