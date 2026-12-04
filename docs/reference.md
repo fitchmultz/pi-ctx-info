@@ -26,7 +26,7 @@ Current hosts use public compaction and retained-message accounting, including s
 
 ## Version history
 
-These notes describe the next release and past releases. Current installation requirements are in the [README](../README.md#quick-start).
+These notes describe past releases. Current installation requirements are in the [README](../README.md#quick-start).
 
 ### 0.3.1
 
