@@ -1,6 +1,6 @@
 {
 	"name": "@fitchmultz/pi-ctx-info",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"description": "Pi extension: /ctx command showing a visual breakdown of what occupies the session context",
 	"keywords": [
 		"context",

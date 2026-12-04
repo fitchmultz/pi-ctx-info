@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 - 2026-12-04
 
 - Publish as the public scoped npm package `@fitchmultz/pi-ctx-info`.
 - Raise the tested Pi floor to 1.8.0 and qualify its exact native SDK/CLI cohort.
