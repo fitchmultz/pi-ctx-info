@@ -421,6 +421,10 @@ nodeTest(
 			disableModelInvocation: true,
 		};
 		h.promptOptions.contextFiles = [{ path: "/repo/AGENTS.md", content: "c".repeat(400) }];
+		const expectedProjectContextTokens = Math.ceil(
+			`<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/repo/AGENTS.md">\n${"c".repeat(400)}\n</project_instructions>\n</project_context>`
+				.length / 4,
+		);
 		const configuredSkills = [autoSkill, manualSkill];
 		h.promptOptions.skills = configuredSkills;
 		const expectedTokensFor = (reader: "read" | "bash" | "indirect") => {
@@ -431,7 +435,7 @@ nodeTest(
 		assert.ok(expectedSkillTokens > 80);
 
 		const baseline = await h.show();
-		assert.match(baseline, /context files ×1\s+100\b/);
+		assert.match(baseline, new RegExp(`context files ×1\\s+${expectedProjectContextTokens}\\b`));
 		assert.match(baseline, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
 		const expanded = await h.show(["e"]);
 		assert.match(expanded, /repo\/AGENTS\.md/);
@@ -441,7 +445,7 @@ nodeTest(
 		// customPrompt replaces only the default prefix; context files and invocable skills stay.
 		h.promptOptions.customPrompt = "Custom system preamble";
 		const withCustom = await h.show();
-		assert.match(withCustom, /context files ×1\s+100\b/);
+		assert.match(withCustom, new RegExp(`context files ×1\\s+${expectedProjectContextTokens}\\b`));
 		assert.match(withCustom, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
 
 		// A prepared system message without structured sections also uses the formatSkillsForPrompt fallback.
@@ -451,7 +455,10 @@ nodeTest(
 		await h.event("agent_settled");
 		const unstructuredPrepared = await h.show();
 		assert.match(unstructuredPrepared, /last prepared request prompt/);
-		assert.match(unstructuredPrepared, /context files ×1\s+100\b/);
+		assert.match(
+			unstructuredPrepared,
+			new RegExp(`context files ×1\\s+${expectedProjectContextTokens}\\b`),
+		);
 		assert.match(unstructuredPrepared, new RegExp(`skills ×1\\s+${expectedSkillTokens}\\b`));
 
 		// Bash-only declared reader uses the bash skill-loading hint.
@@ -469,9 +476,24 @@ nodeTest(
 		h.promptOptions.selectedTools = ["grep"];
 		h.promptOptions.hiddenTools = [];
 		const withoutReader = await h.show();
-		assert.match(withoutReader, /context files ×1\s+100\b/);
+		assert.match(
+			withoutReader,
+			new RegExp(`context files ×1\\s+${expectedProjectContextTokens}\\b`),
+		);
 		assert.doesNotMatch(withoutReader, /skills/);
 		assert.doesNotMatch(await h.show(["e"]), /auto-skill|manual-skill/);
+
+		// Custom options.sections overrides apply after built project_context and skills sections.
+		const customProjectContext = "p".repeat(763);
+		const customSkills = "s".repeat(581);
+		h.promptOptions.sections = {
+			project_context: customProjectContext,
+			skills: customSkills,
+		};
+		const withSectionOverrides = await h.show();
+		assert.match(withSectionOverrides, /context files ×1\s+200\b/);
+		assert.match(withSectionOverrides, /skills ×1\s+150\b/);
+		delete h.promptOptions.sections;
 
 		// Manual-only skills produce an empty formatSkillsForPrompt result and omit the skills row.
 		h.promptOptions.selectedTools = ["read", "bash"];
