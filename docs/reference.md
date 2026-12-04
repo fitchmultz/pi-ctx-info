@@ -28,10 +28,12 @@ Current hosts use public compaction and retained-message accounting, including s
 
 These notes describe the next release and past releases. Current installation requirements are in the [README](../README.md#quick-start).
 
-### Next release
+### 0.3.1
 
+- Publish as the public scoped npm package `@fitchmultz/pi-ctx-info`.
 - Require Pi 1.8.0 and qualify its exact native SDK/CLI cohort.
 - Scroll the overlay with the mouse wheel in fullscreen mode.
+- Exclude hidden tools and non-invocable skills/context from the `/ctx` breakdown, and prefer host `buildSystemPromptSections` and `getCurrentSystemMessage` for system section sizing.
 
 ### 0.3.0
 
