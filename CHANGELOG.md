@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: add archive notice pointing to active home (#58) ([aa51723](https://github.com/fitchmultz/pi-ctx-info/commit/aa51723418c2b60022a8e3c4571cec276fb4e326))
+
+### What's Changed
+
+- docs: add archive notice by @fitchmultz in https://github.com/fitchmultz/pi-ctx-info/pull/58
+
+**Full Changelog**: https://github.com/fitchmultz/pi-ctx-info/compare/v0.3.1...v0.3.2
+
 ## 0.3.1 - 2026-12-04
 
 - Publish as the public scoped npm package `@fitchmultz/pi-ctx-info`.
