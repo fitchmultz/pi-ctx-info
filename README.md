@@ -1,5 +1,7 @@
 # pi-ctx-info
 
+> **Archived:** Active maintenance moved into [fitchmultz/pi-fitch-kit](https://github.com/fitchmultz/pi-fitch-kit). Existing npm releases remain published.
+
 `pi-ctx-info` adds `/ctx` to [Pi](https://pi.dev). The command shows which messages, tool results, and instructions use your context window.
 
 ![The /ctx overlay reads prompt, tool, message, and usage data from Pi. It shows category estimates and the largest entries.](.github/readme/context-overview.png)
